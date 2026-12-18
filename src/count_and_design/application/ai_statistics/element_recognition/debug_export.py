@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import math
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from enum import Enum
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from PIL import Image
@@ -18,21 +19,18 @@ from .block_diagram_table import BlockDiagramTableResult, TableLocation
 from .contracts import ElementRecognitionRequest, ElementRecognitionResult
 
 
-DEBUG_EXPORT_VERSION = "agent3-debug-v1"
+DEBUG_EXPORT_VERSION = "agent3-debug-v3"
 
 
 def build_agent3_debug_payload(
     request: ElementRecognitionRequest | None,
     result: ElementRecognitionResult,
-    page_images: Mapping[int, bytes] | None = None,
-    *,
-    include_page_images: bool = True,
 ) -> dict[str, Any]:
-    """Build a self-contained, JSON-safe Agent3 diagnostic payload.
+    """Build JSON diagnostics referencing the source PDF by filename and page.
 
-    Page PNGs are embedded as base64 by default so an exported file contains
-    the exact model input. Callers may disable them when a compact report is
-    preferred; byte length and SHA-256 remain available in either mode.
+    Page numbers are one-based PDF page numbers. Captured input dimensions and
+    hashes remain available, but export never reads a lazy page-image mapping
+    or embeds page PNGs.
     """
 
     debug_pages = result.raw.get("debug_pages", ())
@@ -42,23 +40,33 @@ def build_agent3_debug_payload(
         if isinstance(page, Mapping)
     }
     page_numbers = _page_numbers(request, result, pages_by_number)
+    request_pages = {page.page_number: page for page in request.pages} if request else {}
+    result_pages = {page.page_number: page for page in result.pages}
     inputs = []
     for page_number in page_numbers:
-        image_bytes = _page_image_bytes(request, page_images, page_number)
         fallback = pages_by_number.get(page_number, {}).get("input", {})
+        page_input = request_pages.get(page_number)
         inputs.append(
             _input_page_dict(
                 page_number,
-                image_bytes,
+                page_input.png_bytes if page_input else b"",
                 fallback=fallback if isinstance(fallback, Mapping) else {},
-                include_page_image=include_page_images,
+                page_result=result_pages.get(page_number),
             )
         )
 
     payload = {
         "schema_version": DEBUG_EXPORT_VERSION,
+        "execution_timeline": result.raw.get("execution_timeline", []),
+        "timing_clock": {"timestamps": "UTC ISO-8601", "durations": "monotonic milliseconds"},
+        "workflow_timeline": [{key: value for key, value in row.items() if not key.startswith("_")}
+                              for row in (request.workflow_timeline if request else result.raw.get("workflow_timeline", []))],
+        "preparation_timings": [{"page_number": page.get("page_number"),
+                                 "timings": page.get("preparation_timings", [])}
+                                for page in _ordered_debug_pages(debug_pages)],
         "input_data": {
             **_request_metadata(request),
+            "file_name": source_file_name(request, result.raw),
             "pages": inputs,
         },
         "table_recognition_results": [
@@ -77,10 +85,7 @@ def build_agent3_debug_payload(
             _category_entry(page, "ocr_node_names")
             for page in _ordered_debug_pages(debug_pages)
         ],
-        "claude_node_name_review_results": [
-            _category_entry(page, "claude_node_name_review")
-            for page in _ordered_debug_pages(debug_pages)
-        ],
+        "lynx_results": _lynx_entries(result, pages_by_number),
     }
     return json_safe(payload)
 
@@ -147,10 +152,7 @@ def table_result_debug_dict(
             "project_type": result.project_type,
             "equipment_family": result.equipment_family,
             "strategy": result.strategy,
-            "string_info": [
-                {"node": row.node, "string_number": row.string_number}
-                for row in result.string_info
-            ],
+            "string_info": [row.to_dict() for row in result.string_info],
             "table_bbox": bbox_debug_dict(result.table_bbox),
             "cropped_image_path": (
                 str(result.cropped_image_path)
@@ -185,6 +187,8 @@ def bbox_debug_dict(box: BoundingBox | None) -> dict[str, float] | None:
 def json_safe(value: Any) -> Any:
     """Recursively normalize provider payloads to values accepted by JSON."""
 
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     if isinstance(value, Enum):
@@ -206,6 +210,29 @@ def json_safe(value: Any) -> Any:
         except Exception:  # noqa: BLE001 - diagnostic fallback
             pass
     return repr(value)
+
+
+def _lynx_entries(result, debug_pages):
+    from .lynx_debug import lynx_result_debug_dict
+
+    tree = getattr(result, "reviewed_tree", None)
+    invs = getattr(tree, "invs", ())
+    scales = {scale.page_number: scale for scale in getattr(tree, "page_scales", ())}
+    is_lynx = (
+        getattr(tree, "project_type", "") in {"LYNX", "LYNX Plus Cluster"}
+        or getattr(result, "equipment_family", "") == "LBD"
+    )
+    entries = []
+    for page in result.pages:
+        captured = debug_pages.get(page.page_number, {}).get("lynx")
+        page_invs = [inv for inv in invs if inv.page == page.page_number]
+        if not (is_lynx or captured or any(inv.clusters for inv in page_invs)):
+            continue
+        entries.append({
+            "page_number": page.page_number,
+            "data": lynx_result_debug_dict(page, page_invs, scales.get(page.page_number), captured),
+        })
+    return entries
 
 
 def _ordered_debug_pages(value: Any) -> list[Mapping[str, Any]]:
@@ -234,23 +261,15 @@ def _page_numbers(
     return sorted(numbers)
 
 
-def _page_image_bytes(
-    request: ElementRecognitionRequest | None,
-    page_images: Mapping[int, bytes] | None,
-    page_number: int,
-) -> bytes:
-    if page_images is not None:
-        try:
-            value = page_images.get(page_number, b"")
-        except Exception:  # noqa: BLE001 - fall back to request bytes
-            value = b""
-        if isinstance(value, bytes) and value:
-            return value
+def source_file_name(request, raw=None) -> str:
+    """Resolve Windows and POSIX source paths without accessing the PDF."""
     if request is not None:
+        if request.pdf_path:
+            return PureWindowsPath(request.pdf_path).name
         for page in request.pages:
-            if page.page_number == page_number:
-                return page.png_bytes
-    return b""
+            if page.pdf_path:
+                return PureWindowsPath(page.pdf_path).name
+    return PureWindowsPath(str((raw or {}).get("file_name") or "")).name
 
 
 def _input_page_dict(
@@ -258,18 +277,22 @@ def _input_page_dict(
     image_bytes: bytes,
     *,
     fallback: Mapping[str, Any],
-    include_page_image: bool,
+    page_result=None,
 ) -> dict[str, Any]:
-    item = dict(fallback)
-    if image_bytes:
+    # Use recognition-time metadata, which describes the actual model input
+    # rather than the GUI's color preview. Whitelisting
+    # also prevents older snapshots from carrying embedded images forward.
+    item = {
+        key: fallback[key]
+        for key in ("media_type", "byte_length", "sha256", "width", "height")
+        if key in fallback
+    }
+    if not item and image_bytes:
         item.update(input_image_debug_dict(page_number, image_bytes))
-        if include_page_image:
-            item["png_base64"] = base64.b64encode(image_bytes).decode("ascii")
-    else:
-        item.setdefault("page_number", page_number)
-        item["png_base64"] = None
-    if not include_page_image:
-        item.pop("png_base64", None)
+    if page_result is not None:
+        item.setdefault("width", page_result.image_width)
+        item.setdefault("height", page_result.image_height)
+    item["page_number"] = page_number
     return item
 
 
@@ -283,6 +306,8 @@ def _request_metadata(request: ElementRecognitionRequest | None) -> dict[str, An
             "default_panel_orientation": "unknown",
             "inv_settings": [],
             "default_offset_snap_step_strings": 1.0,
+            "project_type": "",
+            "eor": "",
         }
     return {
         "project_name": request.project_name,
@@ -329,4 +354,6 @@ def _request_metadata(request: ElementRecognitionRequest | None) -> dict[str, An
         "default_offset_snap_step_strings": (
             request.default_offset_snap_step_strings
         ),
+        "project_type": request.project_type,
+        "eor": request.eor,
     }

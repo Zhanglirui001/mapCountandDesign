@@ -14,6 +14,8 @@ import requests
 
 from count_and_design.application.config import MinerUOcrConfig
 
+from ...llm.deadline import request_timeout
+
 from ..parsing import normalize_ocr_content
 from ..types import OcrResult, OcrServiceError
 
@@ -44,24 +46,19 @@ class MinerUOcrService:
         base_url: str | None = None,
         *,
         timeout: float | None = None,
-        connect_timeout: float | None = None,
         backend: str | None = None,
         effort: str | None = None,
         config: MinerUOcrConfig | None = None,
     ) -> None:
         settings = config or (
-            MinerUOcrConfig(base_url=base_url)
+            MinerUOcrConfig.from_env(base_url=base_url)
             if base_url is not None
             else MinerUOcrConfig.from_env()
         )
         self._base_url = (
             base_url or settings.base_url
         ).rstrip("/")
-        read_timeout = settings.timeout if timeout is None else timeout
-        connect = settings.connect_timeout if connect_timeout is None else connect_timeout
-        # Split (connect, read) so an unreachable server fails within the
-        # connect budget instead of hanging for the full read timeout.
-        self._timeout: tuple[float, float] = (connect, read_timeout)
+        self._timeout = settings.timeout if timeout is None else timeout
         self._backend = backend or settings.backend
         self._effort = effort or settings.effort
         self._lang_list = settings.lang_list
@@ -89,7 +86,7 @@ class MinerUOcrService:
         try:
             response = self._session_for_current_thread().get(
                 f"{self._base_url}/health",
-                timeout=self._timeout,
+                timeout=request_timeout(self._timeout),
             )
         except requests.RequestException as exc:
             raise OcrServiceError(
@@ -160,7 +157,7 @@ class MinerUOcrService:
                 f"{self._base_url}/file_parse",
                 files=[("files", (name, data, mime_type))],
                 data=form,
-                timeout=self._timeout,
+                timeout=request_timeout(self._timeout),
             )
         except requests.RequestException as exc:
             raise OcrServiceError(

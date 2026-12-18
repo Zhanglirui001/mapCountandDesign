@@ -11,9 +11,17 @@ from dataclasses import dataclass, field
 from enum import Enum
 from collections.abc import Callable
 from typing import Any
+import os
+from threading import current_thread
+from time import perf_counter
+from ..cable_type import normalize_cable_type
+from ..timing import utc_now
 
 from ...ai.types import BoundingBox
+from ....models.drawing_scale import DrawingScale
+from .cab_contracts import CabSegment, PageRegionImage
 from ..models import ReviewedTree
+from ..counts import Count, sum_counts
 from .inv_name_matching import InvNameMatch
 
 
@@ -49,24 +57,40 @@ class PanelOrientation(Enum):
         raise ValueError(f"Unknown panel orientation: {value}")
 
 
-class RecognitionIssueSeverity(Enum):
-    WARNING = "warning"
-    ERROR = "error"
+class RecognitionIssueStage(Enum):
+    DETECTION = "detection"
+    TABLE = "table"
+    NODE_NAME = "node_name"
+    GEOMETRY = "geometry"
+    LYNX_INPUT = "lynx_input"
+    LYNX_RELATION = "lynx_relation"
+    CAB_GEOMETRY = "cab_geometry"
+    SCALE = "scale"
+    PROJECT = "project"
+    MANUAL = "manual"
 
 
-@dataclass(frozen=True)
+class RecognitionIssueLevel(Enum):
+    ROOT_CAUSE = "root_cause"
+    DERIVED_IMPACT = "derived_impact"
+    REVIEW_FINDING = "review_finding"
+
+
+@dataclass(frozen=True, kw_only=True)
 class RecognitionIssue:
     code: str
     message: str
-    severity: RecognitionIssueSeverity = RecognitionIssueSeverity.WARNING
+    stage: RecognitionIssueStage
+    level: RecognitionIssueLevel
     page_number: int | None = None
     entity_id: str = ""
     bbox: BoundingBox | None = None
     params: dict[str, object] = field(default_factory=dict)
+    cause_key: tuple[str, int | None, str] | None = None
 
     @property
     def key(self) -> tuple[str, int | None, str]:
-        """Stable identity across wording, severity and geometry changes."""
+        """Stable identity across wording, causal role and geometry changes."""
 
         return (self.code, self.page_number, self.entity_id)
 
@@ -77,7 +101,7 @@ class TrackerDefinition:
 
     code: str
     strings_per_tracker: int
-    total_count: int = 0
+    total_count: Count = 0
     panel_label: str = ""
 
 
@@ -93,7 +117,7 @@ class InvStringCountColumn:
     """One overall-site string-count column for a single INV/PCS/PCU."""
 
     label: str
-    count: int | None = None
+    count: Count | None = None
     column_index: int = 0
 
 
@@ -105,15 +129,17 @@ class InvExpectedStringCount:
     columns: tuple[InvStringCountColumn, ...] = ()
 
     @property
-    def total(self) -> int | None:
+    def total(self) -> Count | None:
         values = [item.count for item in self.columns if item.count is not None]
-        return sum(values) if values else None
+        return sum_counts(values) if values else None
 
 
 @dataclass(frozen=True)
 class ArrayLayoutPageInput:
     page_number: int
     png_bytes: bytes = field(repr=False, compare=False)
+    pdf_path: str = ""
+    preprocessed: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -129,6 +155,14 @@ class ElementRecognitionRequest:
     inv_settings: tuple[InvRecognitionSettings, ...] = ()
     project_name: str = ""
     default_offset_snap_step_strings: float = 1.0
+    # Upload dialog selection. Agent3 cannot see the parent workflow snapshot
+    # once it is running in the model process.
+    project_type: str = ""
+    eor: str = ""
+    page_scales: tuple[DrawingScale, ...] = ()
+    pdf_path: str = ""
+    preprocess_dir: str = ""
+    workflow_timeline: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -150,6 +184,10 @@ class NodeStringTableRow:
 
     node: str
     string_number: int
+    cable_type: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cable_type", normalize_cable_type(self.cable_type))
 
 
 @dataclass(frozen=True)
@@ -164,6 +202,11 @@ class ElementPageResult:
     table_bbox: BoundingBox | None = None
     table_bbox_source: str = ""
     table_bboxes: tuple[BoundingBox, ...] = ()
+    cab_segments: tuple[CabSegment, ...] = ()
+    region_images: tuple[PageRegionImage, ...] = ()
+    # Region the scale model detected on this page, in original page pixels.
+    # Kept on the page so the review canvas can draw where the scale came from.
+    scale_bbox: BoundingBox | None = None
 
 
 @dataclass(frozen=True)
@@ -235,6 +278,7 @@ class ElementRecognitionResult:
                         {
                             "node": row.node,
                             "string_number": row.string_number,
+                            **({"cable_type": row.cable_type} if row.cable_type else {}),
                         }
                         for row in page.table_rows
                     ],
@@ -247,6 +291,17 @@ class ElementRecognitionResult:
                         _bbox_dict(box) for box in page.table_bboxes
                     ],
                     "table_bbox_source": page.table_bbox_source,
+                    "scale_bbox": (
+                        _bbox_dict(page.scale_bbox)
+                        if page.scale_bbox is not None
+                        else None
+                    ),
+                    "cab_segments": [[list(segment.start), list(segment.end)] for segment in page.cab_segments],
+                    "region_images": [
+                        {"region_id": region.region_id, "bbox": _bbox_dict(region.bounds),
+                         "image_width": region.image_width, "image_height": region.image_height}
+                        for region in page.region_images
+                    ],
                     "issues": [_issue_dict(issue) for issue in page.issues],
                 }
                 for page in self.pages
@@ -294,7 +349,9 @@ def _issue_dict(issue: RecognitionIssue) -> dict[str, Any]:
         "code": issue.code,
         "message": issue.message,
         "params": dict(issue.params),
-        "severity": issue.severity.value,
+        "stage": issue.stage.value,
+        "level": issue.level.value,
+        "cause_key": list(issue.cause_key) if issue.cause_key is not None else None,
         "page_number": issue.page_number,
         "entity_id": issue.entity_id,
         "bbox": _bbox_dict(issue.bbox) if issue.bbox is not None else None,
@@ -308,20 +365,23 @@ AGENT3_PROGRESS_STEP_ORDER = (
     "tracker_detection",
     "box_detection",
     "qwen_node_names",
-    "claude_node_review",
     "geometry",
     "finalizing",
 )
+
+AGENT3_LYNX_EVIDENCE_STEPS = ("scale_recognition", "lynx_regions", "cab_detection")
 
 
 @dataclass(frozen=True)
 class Agent3ProgressUpdate:
     """One observable Agent3 pipeline transition.
 
-    ``status`` is one of ``running``, ``completed`` or ``failed``.  Page
+    ``status`` is ``running``, ``progress``, ``completed`` or ``failed``. Page
     stages carry a page number; the final aggregation stage does not.
-    ``worker_name`` identifies the worker so concurrent active tasks can be
-    displayed independently.
+    ``worker_name`` is the UI's logical activity key; ``thread_name`` records
+    the actual Python execution thread. ``task_id`` distinguishes individual
+    Node requests and CAB tiles in timing records. ``fraction`` reports the
+    completed share of a running stage on one page, independent of its status text.
     """
 
     step: str
@@ -329,6 +389,12 @@ class Agent3ProgressUpdate:
     page_number: int | None = None
     detail: str = ""
     worker_name: str = ""
+    task_id: str = ""
+    timestamp: str = field(default_factory=utc_now)
+    monotonic_time: float = field(default_factory=perf_counter, repr=False)
+    process_id: int = field(default_factory=os.getpid)
+    thread_name: str = field(default_factory=lambda: current_thread().name)
+    fraction: float | None = None
 
 
 Agent3ProgressCallback = Callable[[int, int], None]

@@ -11,18 +11,29 @@ from threading import Event
 from PySide6.QtCore import QObject, Signal
 
 from ....application.catalog import ProductPresetService, RackingsService
-from ....application.ordering import (
-    move_selected_items,
-    optional_natural_text_key,
-    sort_selected_slots,
+from ....application.count import (
+    AddRackingEntry,
+    CountCommandBus,
+    CountEditError,
+    CountEditor,
+    CreateChild,
+    CreateLynxPreset,
+    DeleteItem,
+    MoveItems,
+    PasteItem,
+    RemoveRackingEntry,
+    RenumberItems,
+    SetLynxPreset,
+    SortItems,
+    UpdateItemField,
+    UpdateProjectField,
 )
 from ....application.project import ProjectStatsService, ProjectTreeService
 from ....application.version_manager import versionable
 from ....application.voltage_drop import VoltageDropService
 from ....application.voltage_drop.models import VoltageDropReport
 from ....i18n import tr
-from ....models import Inv, Length, Node, Project, Row
-from ....models.length import LengthError
+from ....models import Inv, Node, Project, Row
 from .editor import CountTabEditorBuilder
 from .expansion import TreeExpansionController, tree_item_key
 from ..states import (
@@ -77,6 +88,14 @@ class CountTabViewModel(QObject):
         editor_stats_service = stats_service or ProjectStatsService()
         self._rackings_service = rackings_service or RackingsService()
         self._product_preset_service = product_preset_service or ProductPresetService()
+        # Every project mutation below goes through this editor; the view model
+        # keeps only selection, refresh and signal choreography.
+        self._editor = CountEditor(
+            tree_service=self._tree_service,
+            rackings_service=self._rackings_service,
+            product_preset_service=self._product_preset_service,
+        )
+        self._commands = CountCommandBus(self._editor)
         self._voltage_drop_service = VoltageDropService()
         self._voltage_report: VoltageDropReport | None = None
         self._expansion_controller = TreeExpansionController()
@@ -92,6 +111,10 @@ class CountTabViewModel(QObject):
         self._expanded_ids_initialized: bool = False
         self._node_lookup: dict[str, tuple[str, object]] = {}
         self._project_revision = 0
+        # Set by the application view model: notified after every edit that
+        # changes project content, so the window state and the workspace can
+        # follow Count-tab edits.
+        self.on_project_changed: Callable[[], None] | None = None
         self._state = CountTabState()
 
     @property
@@ -105,6 +128,7 @@ class CountTabViewModel(QObject):
     def set_project(self, project: Project) -> None:
         self.voltage_calculation_invalidated.emit()
         self._project = project
+        self._commands.bind(project)
         self._project_revision += 1
         self._invalidate_results()
         self._expanded_ids_initialized = False
@@ -169,7 +193,17 @@ class CountTabViewModel(QObject):
         target = target_lookup[1] if target_lookup is not None else None
         if target is not None and not any(target is item for item in collection):
             return
-        if move_selected_items(collection, selected, target, after=after):
+        result = self._commands.execute(
+            MoveItems(
+                collection=collection,
+                selected=tuple(selected),
+                target=target,
+                after=after,
+            )
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
+        if result.changed:
             self._invalidate_results()
             self._mark_project_changed()
             self._refresh_structure()
@@ -182,34 +216,19 @@ class CountTabViewModel(QObject):
         context = self._selected_sibling_context()
         if context is None or self._project is None:
             return
-        item_type, collection, selected = context
-        if field == "name" and item_type in {"inv", "node", "row"}:
-            key = lambda item: optional_natural_text_key(item.name)
-        elif field == "racking_pitch" and item_type == "inv":
-            key = lambda item: (
-                (item.racking_pitch or self._project.racking_pitch).length_mm
-                if (item.racking_pitch or self._project.racking_pitch) is not None
-                else None
+        _item_type, collection, selected = context
+        result = self._commands.execute(
+            SortItems(
+                collection=collection,
+                selected=tuple(selected),
+                field=field,
+                descending=descending,
+                voltage_report=self._voltage_report,
             )
-        elif field == "voltage_drop_percent" and item_type == "inv":
-            if self._voltage_report is None:
-                return
-            key = lambda item: (
-                level.voltage_drop_percent
-                if (level := self._voltage_report.for_object(item)) is not None
-                else None
-            )
-        elif field == "cluster_total_length" and item_type == "inv":
-            key = lambda item: sum(
-                node.cluster_length.length_mm
-                for node in item.nodes
-                if node.cluster_length is not None
-            )
-        else:
-            return
-        if sort_selected_slots(
-            collection, selected, key, descending=descending
-        ):
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
+        if result.changed:
             self._invalidate_results()
             self._mark_project_changed()
             self._refresh_structure()
@@ -219,48 +238,18 @@ class CountTabViewModel(QObject):
         context = self._selected_sibling_context()
         if context is None:
             return False
-        item_type, collection, selected = context
-        if item_type not in {"inv", "node", "row"} or len(selected) < 2:
-            return False
-        parsed: list[tuple[str, int, int]] = []
-        for item in selected:
-            match = re.fullmatch(r"(.*?)(\d+)", item.name)
-            if match is None:
-                self.error_occurred.emit(
-                    tr("ordering.renumber_failed_title", "Renumber Failed"),
-                    tr(
-                        "ordering.renumber_requires_suffix",
-                        "Every selected name must end with a number.",
-                    ),
-                )
-                return False
-            digits = match.group(2)
-            parsed.append((match.group(1), int(digits), len(digits)))
-        start = parsed[0][1]
-        number_width = parsed[0][2]
-        generated = [
-            f"{prefix}{str(start + index).zfill(number_width)}"
-            for index, (prefix, _number, _width) in enumerate(parsed)
-        ]
-        selected_ids = {id(item) for item in selected}
-        unselected_names = {
-            item.name for item in collection if id(item) not in selected_ids
-        }
-        if len(set(generated)) != len(generated) or any(
-            name in unselected_names for name in generated
-        ):
-            self.error_occurred.emit(
-                tr("ordering.renumber_failed_title", "Renumber Failed"),
-                tr(
-                    "ordering.renumber_name_conflict",
-                    "Renumbering would create a duplicate sibling name.",
-                ),
+        _item_type, collection, selected = context
+        try:
+            result = self._commands.execute(
+                RenumberItems(collection=collection, selected=tuple(selected))
             )
+        except CountEditError as exc:
+            self.error_occurred.emit(exc.title, exc.message)
             return False
-        if all(item.name == name for item, name in zip(selected, generated)):
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
+        if not result.changed:
             return False
-        for item, name in zip(selected, generated):
-            item.name = name
         self._invalidate_results()
         self._mark_project_changed()
         self._refresh_structure()
@@ -288,18 +277,11 @@ class CountTabViewModel(QObject):
     def update_project_field(self, field_name: str, value: str) -> None:
         if self._project is None:
             return
-        if field_name == "name":
-            self._project.name = value
-        elif field_name == "address":
-            self._project.address = value
-        elif field_name == "client_name":
-            self._project.client_name = value
-        elif field_name == "project_type":
-            self._project.project_type = value
-        elif field_name == "racking_pitch":
-            self._set_optional_length(self._project, "racking_pitch", value)
-        elif field_name == "lynx_preset":
-            self._project.lynx_preset = value if value else None
+        result = self._commands.execute(
+            UpdateProjectField(field_name=field_name, value=value)
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         if field_name == "name":
             self.tree_item_changed.emit(
@@ -321,13 +303,19 @@ class CountTabViewModel(QObject):
     @versionable("version.edit_inv_properties")
     def update_inv_field(self, field_name: str, value: str) -> None:
         current = self._current_lookup()
-        if current is None or current[0] != "inv":
+        if current is None or current[0] != "inv" or self._project is None:
             return
         inv = current[1]
-        if field_name == "name":
-            inv.name = value
-        elif field_name == "racking_pitch":
-            self._set_optional_length(inv, "racking_pitch", value)
+        result = self._commands.execute(
+            UpdateItemField(
+                item_type="inv",
+                item=inv,
+                field_name=field_name,
+                value=value,
+            )
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         if field_name == "name":
             self.tree_item_changed.emit(self._key_for(inv), inv.name)
@@ -346,36 +334,24 @@ class CountTabViewModel(QObject):
     @versionable("version.edit_node_properties")
     def update_node_field(self, field_name: str, value: str) -> None:
         current = self._current_lookup()
-        if current is None or current[0] != "node":
+        if current is None or current[0] != "node" or self._project is None:
             return
         node = current[1]
-        if field_name == "name":
-            node.name = value
-        elif field_name == "racking_pitch":
-            self._set_optional_length(node, "racking_pitch", value)
-        elif field_name == "cluster_length":
-            self._set_optional_length(node, "cluster_length", value)
-        elif field_name == "box_position":
-            try:
-                box_position = float(value)
-            except ValueError:
-                pass
-            else:
-                if box_position < 0:
-                    node.box_position = 0.0
-                    self._refresh_editor()
-                    self.error_occurred.emit(
-                        tr(
-                            "box_position.negative_title",
-                            "Invalid Box Position",
-                        ),
-                        tr(
-                            "box_position.negative_message",
-                            "Box Position cannot be negative and has been set to 0.",
-                        ),
-                    )
-                else:
-                    node.box_position = box_position
+        result = self._commands.execute(
+            UpdateItemField(
+                item_type="node",
+                item=node,
+                field_name=field_name,
+                value=value,
+            )
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
+            if field_name == "special_row":
+                # The old path refreshed the editor before reporting the
+                # rejection so the clamped value was visible; keep that state
+                # update after the warning instead of mutating the node here.
+                self._refresh_editor()
         self._mark_project_changed()
         if field_name == "name":
             self.tree_item_changed.emit(self._key_for(node), node.name)
@@ -397,22 +373,16 @@ class CountTabViewModel(QObject):
         if current is None or current[0] != "row" or self._project is None:
             return
         row = current[1]
-        if field_name == "name":
-            row.name = value
-        elif field_name.startswith("rackings_entry_name:"):
-            # field_name == "rackings_entry_name:<index>"
-            idx = int(field_name.split(":", 1)[1])
-            if 0 <= idx < len(row.racking_entries):
-                row.racking_entries[idx].rackings = value
-                self._rackings_service.ensure_rackings_exists(self._project, value)
-        elif field_name.startswith("rackings_entry_offset:"):
-            idx = int(field_name.split(":", 1)[1])
-            if 0 <= idx < len(row.racking_entries):
-                row.racking_entries[idx].offset = (
-                    self._parse_length(value)
-                    or Length("0mm", registry=self._project.identifier_registry)
-                )
-        self._product_preset_service.sync_product_presets_from_rackings(self._project)
+        result = self._commands.execute(
+            UpdateItemField(
+                item_type="row",
+                item=row,
+                field_name=field_name,
+                value=value,
+            )
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         if field_name == "name":
             self.tree_item_changed.emit(self._key_for(row), row.name)
@@ -425,8 +395,9 @@ class CountTabViewModel(QObject):
         if current is None or current[0] != "row":
             return
         row = current[1]
-        from ....models.row import RackingEntry
-        row.racking_entries.append(RackingEntry())
+        result = self._commands.execute(AddRackingEntry(row=row))
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         self._refresh_editor(select_object=row)
 
@@ -437,8 +408,11 @@ class CountTabViewModel(QObject):
         if current is None or current[0] != "row":
             return
         row = current[1]
-        if 0 <= index < len(row.racking_entries) and len(row.racking_entries) > 1:
-            del row.racking_entries[index]
+        result = self._commands.execute(
+            RemoveRackingEntry(row=row, index=index)
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         self._refresh_editor(select_object=row)
 
@@ -447,9 +421,13 @@ class CountTabViewModel(QObject):
         current = self._current_lookup()
         if self._project is None or current is None:
             return
-        created = self._tree_service.create_child(self._project, current[0], current[1])
+        result = self._commands.execute(
+            CreateChild(item_type=current[0], item=current[1])
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
-        self._refresh_structure(select_object=created or current[1])
+        self._refresh_structure(select_object=result.created or current[1])
 
     def copy_selected(self) -> None:
         current = self._current_lookup()
@@ -462,13 +440,16 @@ class CountTabViewModel(QObject):
         current = self._current_lookup()
         if self._project is None or current is None or self._clipboard is None:
             return
-        created = self._tree_service.paste_item(
-            self._project,
-            current[0],
-            current[1],
-            self._clipboard,
+        result = self._commands.execute(
+            PasteItem(
+                item_type=current[0],
+                item=current[1],
+                clipboard=self._clipboard,
+            )
         )
-        if created is not None:
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
+        if result.created is not None:
             self._expanded_ids.add(self._key_for(current[1]))
         self._mark_project_changed()
         self._refresh_structure(select_object=current[1])
@@ -478,9 +459,13 @@ class CountTabViewModel(QObject):
         current = self._current_lookup()
         if self._project is None or current is None:
             return
-        fallback = self._tree_service.delete_item(self._project, current[0], current[1])
+        result = self._commands.execute(
+            DeleteItem(item_type=current[0], item=current[1])
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
-        self._refresh_structure(select_object=fallback or self._project)
+        self._refresh_structure(select_object=result.fallback or self._project)
 
     # ------------------------------------------------------------------
     # Alt+1 / Alt+2 / Alt+3  shortcut handlers
@@ -513,8 +498,13 @@ class CountTabViewModel(QObject):
             self._refresh_editor()
 
     def project_changed(self) -> None:
-        """Invalidate a running calculation after another tab edits the project."""
-        self._mark_project_changed()
+        """Invalidate a running calculation after another tab edits the project.
+
+        AppViewModel._on_project_edited reports this change to the project
+        session itself, so only Count-tab state is refreshed here; calling
+        on_project_changed would report the same edit twice.
+        """
+        self._bump_project_revision()
         self._refresh_editor()
 
     def create_voltage_calculation_request(
@@ -653,6 +643,14 @@ class CountTabViewModel(QObject):
             self.state_changed.emit(self._state)
 
     def _mark_project_changed(self) -> None:
+        """Record a Count-tab edit and notify the owning view model."""
+
+        self._bump_project_revision()
+        notify = self.on_project_changed
+        if notify is not None:
+            notify()
+
+    def _bump_project_revision(self) -> None:
         self._project_revision += 1
         self.voltage_calculation_invalidated.emit()
 
@@ -751,19 +749,6 @@ class CountTabViewModel(QObject):
     def _invalidate_results(self) -> None:
         self._voltage_report = None
 
-    def _set_optional_length(
-        self,
-        target: object,
-        field_name: str,
-        value: str,
-    ) -> None:
-        if not value.strip():
-            setattr(target, field_name, None)
-            return
-        parsed = self._parse_length(value)
-        if parsed is not None:
-            setattr(target, field_name, parsed)
-
     def _lynx_target(self, item_type: str) -> object | None:
         if self._project is None:
             return None
@@ -775,10 +760,16 @@ class CountTabViewModel(QObject):
         return current[1]
 
     def _set_lynx_preset(self, item_type: str, value: str) -> None:
+        if self._project is None:
+            return
         target = self._lynx_target(item_type)
         if target is None:
             return
-        setattr(target, "lynx_preset", value if value else None)
+        result = self._commands.execute(
+            SetLynxPreset(target=target, value=value)
+        )
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         self._refresh_editor()
 
@@ -788,25 +779,11 @@ class CountTabViewModel(QObject):
         target = self._lynx_target(item_type)
         if target is None:
             return
-        preset = self._product_preset_service.create_lynx_preset(
-            self._project
-        )
-        setattr(target, "lynx_preset", preset.name)
+        result = self._commands.execute(CreateLynxPreset(target=target))
+        if result.error_message:
+            self.error_occurred.emit(result.error_title, result.error_message)
         self._mark_project_changed()
         self._refresh_editor()
-
-    def _parse_length(self, value: str) -> Length | None:
-        if self._project is None or not value.strip():
-            return None
-        try:
-            return Length(value.strip(), registry=self._project.identifier_registry)
-        except LengthError as exc:
-            self.error_occurred.emit(
-                tr(f"length.error.{exc.code}_title",
-                   tr("length_identifiers_tab.dimension_error_title", "Error")),
-                tr(f"length.error.{exc.code}", str(exc)).format(**exc.params),
-            )
-            return None
 
     def _register(self, item_type: str, item: object) -> str:
         key = self._key_for(item)

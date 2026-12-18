@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import (
+    OpenRouterLlmConfig,
+    ProviderRuntimeConfig,
+    QwenLlmConfig,
+    load_configuration,
+)
+
 from pathlib import Path
 
-from count_and_design.application.config import (
-    BedrockLlmConfig,
-    OpenRouterLlmConfig,
-    QwenLlmConfig,
-)
-from count_and_design.application.env import env_str, load_env_file
 
 from .providers import (
-    BedrockLlmProvider,
     OpenRouterLlmProvider,
     QwenLlmProvider,
 )
@@ -23,16 +23,16 @@ def create_llm_provider_from_env(
     env_path: str | Path | None = None,
     *,
     provider: str | None = None,
+    timeout: float | None = None,
 ) -> LlmProvider:
-    load_env_file(env_path)
-    selected = (provider or env_str("LLM_PROVIDER", "qwen")).strip().lower()
-    if selected == "bedrock":
-        return BedrockLlmProvider(BedrockLlmConfig.from_env(env_path))
+    if env_path is not None:
+        load_configuration(env_path)
+    selected = (provider or ProviderRuntimeConfig.from_env().llm_provider).strip().lower()
     if selected == "openrouter":
-        return OpenRouterLlmProvider(OpenRouterLlmConfig.from_env(env_path))
+        return OpenRouterLlmProvider(OpenRouterLlmConfig.from_env(timeout=timeout))
     if selected == "qwen":
-        return QwenLlmProvider(QwenLlmConfig.from_env(env_path))
+        return QwenLlmProvider(QwenLlmConfig.from_env(timeout=timeout))
     raise ValueError(
         f"Unsupported LLM provider '{selected}'. "
-        "Expected 'qwen', 'bedrock', or 'openrouter'."
+        "Expected 'qwen' or 'openrouter'."
     )

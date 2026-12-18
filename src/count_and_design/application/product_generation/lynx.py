@@ -466,7 +466,7 @@ def _make_lynx_branch_semi(
 def _calculate_slot_positions(node: Node, preset: ProductPreset) -> list[int]:
     """计算 slot 的 position 列表（1-based Row 编号）。
 
-    第 i 个 slot 的位置为 floor(box_position) + 1 + (i-1) * row_per_overmold，
+    第 i 个 slot 的位置为 floor(special_row) + 1 + (i-1) * row_per_overmold，
     position 必须 <= Row 的总数。若 tail_shortened 为 True 且最后一个 slot
     与最后一个 Row 对齐，则删除该 slot。
     """
@@ -475,7 +475,7 @@ def _calculate_slot_positions(node: Node, preset: ProductPreset) -> list[int]:
         return []
 
     row_per_overmold = preset.row_per_overmold
-    box_pos = node.box_position
+    box_pos = node.special_row
 
     positions: list[int] = []
     i = 1
@@ -784,8 +784,8 @@ def _set_lynx_metadata(
     for prod in (pos_product, neg_product):
         prod.product_type = "LYNX"
         prod.node_name = node.name
-        prod.box_position = node.box_position
-        prod.cluster_length_ft = round(cluster_len.to_ft(), 4)
+        prod.special_row = node.special_row
+        prod.total_cab_length_ft = round(cluster_len.to_ft(), 4)
         prod.buffer_length_ft = round(buffer_len.to_ft(), 4)
         prod.first_slot_length_ft = round(first_slot_len.to_ft(), 4)
         prod.external_main_line_total_ft = round(external_length.to_ft(), 4)
@@ -818,7 +818,7 @@ def _make_lynx_product(
     新逻辑：
     1. 计算 Slot 位置
     2. 分配 Overmold（处理产品数量上限 8）
-    3. 生成外部主线 = cluster_length + buffer_length + first_slot_length
+    3. 生成外部主线 = total_cab_length + buffer_length + first_slot_length
     4. 为每个 Overmold 生成半成品（含动态铜线长度的支线）
     5. 相邻 Overmold 之间生成内部主线
     """
@@ -848,12 +848,12 @@ def _make_lynx_product(
     )
 
     # ---- 3. 生成外部主线 ----
-    cluster_len = node.cluster_length or Length("0mm")
+    cluster_len = node.total_cab_length or Length("0mm")
     buffer_len = preset.buffer_length
-    # first_slot_length = abs(first_slot.position - box_position) * racking_pitch
+    # first_slot_length = abs(first_slot.position - special_row) * racking_pitch
     if slot_positions:
         first_slot_pos = slot_positions[0]
-        first_slot_length_val = abs(first_slot_pos - node.box_position)
+        first_slot_length_val = abs(first_slot_pos - node.special_row)
     else:
         first_slot_length_val = 0.0
     # 将 first_slot_length_val（无单位的倍数）乘以 racking_pitch

@@ -290,7 +290,7 @@ class VoltageDropService:
                             panel = self._configure_product_panel(ctx, project, preset, product)
                             if panel is not None:
                                 try:
-                                    rtr = abs(node.box_position - row_index)
+                                    rtr = abs(node.special_row - row_index)
                                     pitch_candidate = _LengthCandidate(
                                         f"{product.source_pitch.object_kind}.racking_pitch",
                                         pitch,
@@ -431,12 +431,12 @@ class VoltageDropService:
                                     self._pitch_source(project, inv, node),
                                 ),
                             ]
-                            if node.cluster_length is not None:
+                            if node.total_cab_length is not None:
                                 candidates.append(
                                     _LengthCandidate(
-                                        f"Node[{node.name}].cluster_length",
-                                        node.cluster_length,
-                                        self._source("node", node, "cluster_length"),
+                                        f"Node[{node.name}].total_cab_length",
+                                        node.total_cab_length,
+                                        self._source("node", node, "total_cab_length"),
                                     )
                                 )
                             for candidate_row in node.rows:
@@ -1400,22 +1400,22 @@ class VoltageDropService:
 
         product.string_count = sum(p.branch_count for _, _, batch in allocations for p, _, _ in batch)
         total_current = sum(branch_currents)
-        cluster_length = node.cluster_length if node.cluster_length is not None else Length("0mm")
+        total_cab_length = node.total_cab_length if node.total_cab_length is not None else Length("0mm")
         first_slot_length = (
             self._length_op(
-                lambda: pitch * abs(slot_positions[0] - node.box_position),
+                lambda: pitch * abs(slot_positions[0] - node.special_row),
                 (_LengthCandidate("Racking pitch", pitch, product.source_pitch),),
             )
             if slot_positions
             else Length("0mm")
         )
         external_length = self._length_op(
-            lambda: cluster_length + preset.buffer_length + first_slot_length,
+            lambda: total_cab_length + preset.buffer_length + first_slot_length,
             (
                 _LengthCandidate(
-                    f"Node[{node.name}].cluster_length",
-                    cluster_length,
-                    self._source("node", node, "cluster_length"),
+                    f"Node[{node.name}].total_cab_length",
+                    total_cab_length,
+                    self._source("node", node, "total_cab_length"),
                 ),
                 _LengthCandidate(
                     f"ProductPreset[{preset.name}].buffer_length",
@@ -1428,8 +1428,8 @@ class VoltageDropService:
         external_source = self._negative_operand_source(
             [
                 (
-                    cluster_length,
-                    self._source("node", node, "cluster_length"),
+                    total_cab_length,
+                    self._source("node", node, "total_cab_length"),
                 ),
                 (
                     preset.buffer_length,

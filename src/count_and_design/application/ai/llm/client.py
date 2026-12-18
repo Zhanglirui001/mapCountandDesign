@@ -7,14 +7,12 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from count_and_design.application.config import (
-    BedrockLlmConfig,
     OpenRouterLlmConfig,
     QwenLlmConfig,
 )
 
 from .factory import create_llm_provider_from_env
 from .providers import (
-    BedrockLlmProvider,
     OpenRouterLlmProvider,
     QwenLlmProvider,
 )
@@ -27,11 +25,11 @@ from .types import (
 )
 
 _ResultT = TypeVar("_ResultT")
-_KNOWN_PROVIDERS = (QwenLlmProvider, BedrockLlmProvider, OpenRouterLlmProvider)
+_KNOWN_PROVIDERS = (QwenLlmProvider, OpenRouterLlmProvider)
 
 
 class LlmClient:
-    """Stable facade over Qwen, Bedrock, OpenRouter, or another LLM provider."""
+    """Stable facade over Qwen, OpenRouter, or another LLM provider."""
 
     def __init__(
         self,
@@ -54,17 +52,19 @@ class LlmClient:
         *,
         provider: str | None = None,
         fallback: LlmProvider | None = None,
+        timeout: float | None = None,
     ) -> "LlmClient":
         return cls(
             provider=create_llm_provider_from_env(
                 env_path,
                 provider=provider,
+                timeout=timeout,
             ),
             fallback=fallback,
         )
 
     @property
-    def config(self) -> QwenLlmConfig | BedrockLlmConfig | OpenRouterLlmConfig:
+    def config(self) -> QwenLlmConfig | OpenRouterLlmConfig:
         if isinstance(self._provider, _KNOWN_PROVIDERS):
             return self._provider.config
         raise AttributeError(

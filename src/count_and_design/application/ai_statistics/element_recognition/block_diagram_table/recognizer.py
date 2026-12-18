@@ -2,13 +2,22 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import RecognitionTimeouts
+from count_and_design.application.ai.llm.deadline import recognition_deadline
+
+from count_and_design.application.config import (
+    Agent3RuntimeConfig,
+    BlockDiagramTableConfig,
+    OpenRouterLlmConfig,
+)
+
 import tempfile
-from dataclasses import replace
 from time import perf_counter
 from uuid import uuid4
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Sequence
+from threading import BoundedSemaphore, Lock
 
 from PIL import Image
 
@@ -18,7 +27,6 @@ from count_and_design.application.ai import (
     OnnxRuntimeYoloDetector,
 )
 from count_and_design.application.ai.llm.providers import (
-    BedrockLlmProvider,
     OpenRouterLlmProvider,
 )
 from count_and_design.application.ai.yolo.runtime import (
@@ -27,15 +35,9 @@ from count_and_design.application.ai.yolo.runtime import (
     bundled_yolo_model_dir,
     resolve_yolo_model_path,
 )
-from count_and_design.application.config import (
-    BedrockLlmConfig,
-    BlockDiagramTableConfig,
-    OpenRouterLlmConfig,
-)
 
 from .common import (
-    STRATEGY_MINERU_CLAUDE,
-    STRATEGY_YOLO_CLAUDE,
+    STRATEGY_MINERU_GLM,
     STRATEGY_YOLO_GLM,
     BlockDiagramTableError,
     BlockDiagramTableResult,
@@ -53,7 +55,7 @@ from .common import (
     select_table_bbox,
     select_yolo_table_bbox,
 )
-from .prompts import BLOCK_DIAGRAM_TABLE_VISION_PROMPT
+from .prompts import table_vision_prompt
 
 # MinerU expresses layout bboxes in a 0..1000 page space, while YOLO boxes are
 # normalized 0..1. IoU matching needs both in the same space.
@@ -67,13 +69,14 @@ class BlockDiagramTableRecognizer:
         self,
         config: BlockDiagramTableConfig | None = None,
         mineru: MinerUOcrService | None = None,
-        bedrock: BedrockLlmProvider | None = None,
+        bedrock: OpenRouterLlmProvider | None = None,
         glm: OpenRouterLlmProvider | None = None,
         *,
         temp_dir: str | Path | None = None,
         block_schedule_detector: OnnxRuntimeYoloDetector | None = None,
     ) -> None:
         self.config = config or BlockDiagramTableConfig.from_env()
+        self._timeouts = RecognitionTimeouts.from_env()
         self.mineru = mineru or MinerUOcrService()
         self.bedrock = bedrock
         self.glm = glm
@@ -84,6 +87,9 @@ class BlockDiagramTableRecognizer:
             Path(temp_dir).expanduser() if temp_dir is not None else None
         )
         self._block_schedule_detector = block_schedule_detector
+
+        self._preparation_slots = BoundedSemaphore(Agent3RuntimeConfig.from_env().agent3_table_prepare_workers)
+        self._detector_lock = Lock()
 
     @classmethod
     def from_env(
@@ -97,7 +103,7 @@ class BlockDiagramTableRecognizer:
         )
 
     def recognize(self, image: ImageInput) -> BlockDiagramTableResult:
-        """Locate the table region, then have Claude read it.
+        """Locate the table region, then have the vision model read it.
 
         The locate result is a first-class value: extraction only starts once
         a location exists, and any extraction failure carries the location
@@ -121,28 +127,28 @@ class BlockDiagramTableRecognizer:
     ) -> TableLocation:
         """Find the table region without calling any LLM."""
 
-        strategy = self.config.strategy
-        if strategy == STRATEGY_MINERU_CLAUDE:
-            return TableLocation(
-                bbox=self.locate_table_bbox(image_path, image_bytes),
-                source="mineru",
+        with recognition_deadline(self._timeouts.agent3_table_location):
+            strategy = self.config.strategy
+            if strategy == STRATEGY_MINERU_GLM:
+                return TableLocation(
+                    bbox=self.locate_table_bbox(image_path, image_bytes),
+                    source="mineru",
+                )
+            if strategy == STRATEGY_YOLO_GLM:
+                regions, locate_meta = self.locate_table_bbox_yolo_or_mineru(
+                    image_path,
+                    image_bytes,
+                )
+                return TableLocation(
+                    bbox=regions[0].bbox,
+                    source=str(locate_meta.get("table_bbox_source", "")),
+                    raw=locate_meta,
+                    regions=tuple(regions),
+                )
+            raise BlockDiagramTableError(
+                f"Unknown block-diagram table strategy: {strategy!r}. "
+                f"Expected one of: {STRATEGY_MINERU_GLM!r}, {STRATEGY_YOLO_GLM!r}."
             )
-        if strategy in {STRATEGY_YOLO_CLAUDE, STRATEGY_YOLO_GLM}:
-            regions, locate_meta = self.locate_table_bbox_yolo_or_mineru(
-                image_path,
-                image_bytes,
-            )
-            return TableLocation(
-                bbox=regions[0].bbox,
-                source=str(locate_meta.get("table_bbox_source", "")),
-                raw=locate_meta,
-                regions=tuple(regions),
-            )
-        raise BlockDiagramTableError(
-            f"Unknown block-diagram table strategy: {strategy!r}. "
-            f"Expected one of: {STRATEGY_MINERU_CLAUDE!r}, "
-            f"{STRATEGY_YOLO_CLAUDE!r}, {STRATEGY_YOLO_GLM!r}."
-        )
 
     def extract_table_from_location(
         self,
@@ -159,68 +165,59 @@ class BlockDiagramTableRecognizer:
         exports even when the LLM call fails.
         """
 
-        try:
-            regions = tuple(location.regions) or (
-                TableRegion(bbox=location.bbox, kind=location.source),
-            )
-            stem = image_path.stem if image_path else "block_table"
-            cropped_paths = self.crop_regions(
-                image_bytes,
-                regions,
-                stem=stem,
-                crop_ratio=1.0,
-                suffix="full",
-            )
-            cropped_images = [path.read_bytes() for path in cropped_paths]
-            llm = self._vision_llm(strategy)
-            llm_started = perf_counter()
-            extraction = extract_table_json_from_image(
-                llm,
-                cropped_images,
-                BLOCK_DIAGRAM_TABLE_VISION_PROMPT,
-                bedrock_max_transport_bytes=(
-                    self.config.bedrock_max_transport_bytes
-                ),
-                provider_name=(
-                    "GLM" if strategy == STRATEGY_YOLO_GLM else "Claude"
-                ),
-            )
-            llm_seconds = perf_counter() - llm_started
-            raw_output = dict(extraction.raw_output)
-            raw_output.update(location.raw)
-            raw_output["table_bbox_source"] = location.source
-            raw_output["table_bboxes"] = [
-                [
-                    region.bbox.x1,
-                    region.bbox.y1,
-                    region.bbox.x2,
-                    region.bbox.y2,
+        with recognition_deadline(self._timeouts.agent3_table_extraction):
+            try:
+                regions = tuple(location.regions) or (
+                    TableRegion(bbox=location.bbox, kind=location.source),
+                )
+                stem = image_path.stem if image_path else "block_table"
+                with self._preparation_slots:
+                    cropped_paths = self.crop_regions(
+                        image_bytes, regions, stem=stem, crop_ratio=1.0, suffix="full",
+                    )
+                    cropped_images = [path.read_bytes() for path in cropped_paths]
+                llm = self._vision_llm(strategy)
+                llm_started = perf_counter()
+                extraction = extract_table_json_from_image(
+                    llm,
+                    cropped_images,
+                    table_vision_prompt(self._timeouts.agent3_table_extraction),
+                    bedrock_max_transport_bytes=(
+                        self.config.bedrock_max_transport_bytes
+                    ),
+                    provider_name="GLM",
+                )
+                llm_seconds = perf_counter() - llm_started
+                raw_output = dict(extraction.raw_output)
+                raw_output.update(location.raw)
+                raw_output["table_bbox_source"] = location.source
+                raw_output["table_bboxes"] = [
+                    [
+                        region.bbox.x1,
+                        region.bbox.y1,
+                        region.bbox.x2,
+                        region.bbox.y2,
+                    ]
+                    for region in regions
                 ]
-                for region in regions
-            ]
-            raw_output["table_region_kinds"] = [region.kind for region in regions]
-            raw_output["table_crop_paths"] = [str(path) for path in cropped_paths]
-            timing_key = (
-                "glm_seconds"
-                if strategy == STRATEGY_YOLO_GLM
-                else "claude_seconds"
-            )
-            raw_output[timing_key] = round(llm_seconds, 3)
-            raw_output["total_seconds"] = round(
-                float(location.raw.get("yolo_seconds", 0.0))
-                + float(location.raw.get("mineru_seconds", 0.0))
-                + llm_seconds,
-                3,
-            )
-            return build_result(
-                extraction.payload,
-                strategy=strategy,
-                table_bbox=location.bbox,
-                cropped_image_path=cropped_paths[0],
-                raw_output=raw_output,
-            )
-        except BlockDiagramTableError as exc:
-            raise exc.with_location(location) from exc
+                raw_output["table_region_kinds"] = [region.kind for region in regions]
+                raw_output["table_crop_paths"] = [str(path) for path in cropped_paths]
+                raw_output["glm_seconds"] = round(llm_seconds, 3)
+                raw_output["total_seconds"] = round(
+                    float(location.raw.get("yolo_seconds", 0.0))
+                    + float(location.raw.get("mineru_seconds", 0.0))
+                    + llm_seconds,
+                    3,
+                )
+                return build_result(
+                    extraction.payload,
+                    strategy=strategy,
+                    table_bbox=location.bbox,
+                    cropped_image_path=cropped_paths[0],
+                    raw_output=raw_output,
+                )
+            except BlockDiagramTableError as exc:
+                raise exc.with_location(location) from exc
 
     def recognize_to_json(self, image: ImageInput) -> str:
         return self.recognize(image).to_json()
@@ -366,17 +363,15 @@ class BlockDiagramTableRecognizer:
     def _vision_llm(
         self,
         strategy: str,
-    ) -> BedrockLlmProvider | OpenRouterLlmProvider:
-        if strategy == STRATEGY_YOLO_GLM:
-            if self.glm is not None:
-                return self.glm
-            return OpenRouterLlmProvider(
-                replace(
-                    OpenRouterLlmConfig.from_env(),
-                    model=self.config.openrouter_model,
-                )
-            )
-        return self.bedrock or BedrockLlmProvider(BedrockLlmConfig.from_env())
+    ) -> OpenRouterLlmProvider:
+        if self.glm is not None:
+            return self.glm
+        if self.bedrock is not None:
+            return self.bedrock
+        # Agent2 and Agent3 share one OpenRouter model chain: both read
+        # OPENROUTER_MODEL / OPENROUTER_FALLBACK_MODEL, with no table-only
+        # model override.
+        return OpenRouterLlmProvider(OpenRouterLlmConfig.from_env())
 
     def _yolo_rejection_note(self, yolo_confidence: float | None) -> str:
         """Describe why the YOLO result was not accepted directly."""
@@ -435,6 +430,10 @@ class BlockDiagramTableRecognizer:
         )
 
     def _schedule_detector(self) -> OnnxRuntimeYoloDetector:
+        with self._detector_lock:
+            return self._get_schedule_detector()
+
+    def _get_schedule_detector(self) -> OnnxRuntimeYoloDetector:
         if self._block_schedule_detector is None:
             model_path = resolve_yolo_model_path(
                 bundled_yolo_model_dir(),
@@ -444,8 +443,10 @@ class BlockDiagramTableRecognizer:
             self._block_schedule_detector = OnnxRuntimeYoloDetector(
                 model_path,
                 confidence=self.config.yolo_detection_confidence,
+                max_det=self.config.yolo_max_det,
                 source=f"onnxruntime:{BLOCK_SCHEDULE_MODEL_TYPE}",
             )
+            self._block_schedule_detector.configure_parallelism(2, 2)
         return self._block_schedule_detector
 
     def parse_page_layout(

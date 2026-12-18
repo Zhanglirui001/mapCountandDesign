@@ -65,8 +65,8 @@ class EditorState:
     racking_pitch: str = ""
     lynx_preset_name: str = ""
     lynx_preset_options: tuple[str, ...] = ()
-    cluster_length: str = ""
-    box_position: float = 0.0
+    total_cab_length: str = ""
+    special_row: float = 0.0
     racking_entries: tuple[tuple[str, str], ...] = ()  # ((rackings_name, offset), ...)
     rackings_options: tuple[str, ...] = ()
     identifier_options: tuple[tuple[str, str], ...] = ()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import ExecutionConfig
+
 import copy
 import re
 import uuid
@@ -1122,7 +1124,7 @@ class DataFillDialog(QDialog):
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._worker is not None and self._worker.isRunning():
             self._view_model.cancel_data_fill()
-            if not self._worker.wait(2000):
+            if not self._worker.wait(ExecutionConfig.from_env().data_fill_shutdown_timeout_ms):
                 event.ignore()
                 return
         super().closeEvent(event)

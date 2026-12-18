@@ -143,7 +143,7 @@ class ProductGenerationService:
                         extender_length = Length("0mm")
                         # 记录已遍历的 preset 名称，用于计算"跨过的产品"
                         seen_presets: list[str] = []
-                        rtr = abs(node.box_position - row_num)
+                        rtr = abs(node.special_row - row_num)
                         for preset_index, preset_name in enumerate(
                             entry_rackings.product_presets
                         ):

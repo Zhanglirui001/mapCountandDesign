@@ -108,8 +108,8 @@ class CountTabEditorBuilder:
                     tr("count_tab.header.rackings", "Rackings"),
                     tr("count_tab.header.pitch", "Pitch"),
                     tr("count_tab.header.lynx_preset", "LYNX Preset"),
-                    tr("count_tab.header.cluster_length", "Cluster Length"),
-                    tr("count_tab.header.box_position", "Box Position"),
+                    tr("count_tab.header.total_cab_length", "Total CAB Length"),
+                    tr("count_tab.header.special_row", "Special Row"),
                     tr(
                         "count_tab.header.product_presets",
                         "ProductPresets",
@@ -165,8 +165,8 @@ class CountTabEditorBuilder:
                 racking_pitch=self.format_length(node.racking_pitch),
                 lynx_preset_name=node.lynx_preset or "",
                 lynx_preset_options=lynx_options,
-                cluster_length=self.format_length(node.cluster_length),
-                box_position=node.box_position,
+                total_cab_length=self.format_length(node.total_cab_length),
+                special_row=node.special_row,
                 identifier_options=identifier_options,
                 results=self._build_results(
                     self._stats_service.build_node_overview(project, node),

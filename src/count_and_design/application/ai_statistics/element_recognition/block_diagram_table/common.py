@@ -14,15 +14,12 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from io import BytesIO
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
 
 from count_and_design.application.ai import BoundingBox, DetectionResult
 from count_and_design.application.ai.llm.providers import (
-    BedrockLlmProvider,
     OpenRouterLlmProvider,
 )
 from count_and_design.application.ai.llm.types import LlmServiceError
@@ -33,12 +30,13 @@ from count_and_design.application.image_transport import (
     compress_image_for_bedrock as _compress_image_for_bedrock,
 )
 
+from ...cable_type import normalize_cable_type
+
 # --- Types -------------------------------------------------------------------
 
 ImageInput = str | Path | bytes
 
-STRATEGY_MINERU_CLAUDE = "mineru_claude"
-STRATEGY_YOLO_CLAUDE = "yolo_claude"
+STRATEGY_MINERU_GLM = "mineru_glm"
 STRATEGY_YOLO_GLM = "yolo_glm"
 
 
@@ -125,6 +123,13 @@ class BlockDiagramTableRow:
 
     node: str
     string_number: int
+    cable_type: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        row = {"node": self.node, "string_number": self.string_number}
+        if self.cable_type:
+            row["cable_type"] = self.cable_type
+        return row
 
 
 @dataclass(frozen=True)
@@ -153,13 +158,7 @@ class BlockDiagramTableResult:
         return {
             "project_type": self.project_type,
             "equipment_family": self.equipment_family,
-            "string_info": [
-                {
-                    "node": item.node,
-                    "string_number": item.string_number,
-                }
-                for item in self.string_info
-            ],
+            "string_info": [item.to_dict() for item in self.string_info],
         }
 
     def to_json(self, *, indent: int | None = 2) -> str:
@@ -287,7 +286,7 @@ def compress_image_for_bedrock(
     *,
     max_transport_bytes: int | None = None,
 ) -> tuple[bytes, str]:
-    limit = max_transport_bytes or BlockDiagramTableConfig().bedrock_max_transport_bytes
+    limit = max_transport_bytes or BlockDiagramTableConfig.from_env().bedrock_max_transport_bytes
     try:
         return _compress_image_for_bedrock(
             image_bytes,
@@ -899,6 +898,8 @@ def validate_structured_table(payload: Mapping[str, Any]) -> None:
 
 def normalize_equipment_family(raw: str) -> str:
     normalized = raw.strip().upper()
+    if normalized in {"CB", "CMB"}:
+        return "CBX"
     if normalized in {"CBX", "LBD"}:
         return normalized
     if normalized in {"LBD", "LOAD BREAK DISCONNECT", "LOAD BREAK"} or (
@@ -919,12 +920,12 @@ normalize_project_type = normalize_equipment_family
 
 
 def extract_table_json_from_image(
-    llm: BedrockLlmProvider | OpenRouterLlmProvider,
+    llm: OpenRouterLlmProvider,
     image_bytes: bytes | Sequence[bytes],
     prompt: str,
     *,
     bedrock_max_transport_bytes: int | None = None,
-    provider_name: str = "Claude",
+    provider_name: str = "OpenRouter",
 ) -> LlmExtraction:
     """Extract the schedule JSON from one image or an ordered set of images.
 
@@ -956,6 +957,8 @@ def extract_table_json_from_image(
     raw_output = llm_raw_output(completion)
     try:
         payload = parse_json_object(completion.content)
+        if payload.get("status") in {"no_table", "unreadable"}:
+            raise BlockDiagramTableError(f"Table recognition stopped: {payload['status']}.")
         validate_structured_table(payload)
     except BlockDiagramTableError as exc:
         raise BlockDiagramTableError(
@@ -978,6 +981,7 @@ def build_result(
         BlockDiagramTableRow(
             node=str(item["node"]),
             string_number=int(item["string_number"]),
+            cable_type=normalize_cable_type(item.get("cable_type")),
         )
         for item in structured["string_info"]
         if isinstance(item, Mapping)

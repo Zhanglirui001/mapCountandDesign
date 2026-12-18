@@ -431,7 +431,9 @@ class CountTab(VoltageFocusWidget):
         if self._voltage_worker is not None:
             self._cancel_voltage_calculation()
 
-    def shutdown_voltage_calculation(self, timeout_ms: int = 2000) -> bool:
+    def shutdown_voltage_calculation(self, timeout_ms: int | None = None) -> bool:
+        from count_and_design.application.config import ExecutionConfig
+        timeout_ms = ExecutionConfig.from_env().voltage_shutdown_timeout_ms if timeout_ms is None else timeout_ms
         worker = self._voltage_worker
         if worker is None or not worker.isRunning():
             return True
@@ -603,14 +605,14 @@ class CountTab(VoltageFocusWidget):
                                                 "count_tab.tooltip.lynx_preset")
         self.register_voltage_field("lynx_preset", preset_edit)
         form.addRow(tr("count_tab.form.lynx_preset", "LYNX Preset:"), preset_edit)
-        cluster_edit = self._make_length_edit(editor.cluster_length, editor.identifier_options,
-                                           lambda value: self._view_model.update_node_field("cluster_length", value),
-                                           "count_tab.tooltip.cluster_length")
-        self.register_voltage_field("cluster_length", cluster_edit)
-        form.addRow(tr("count_tab.form.cluster_length", "Cluster Length:"), cluster_edit)
-        self._bind_float_edit(form, tr("count_tab.form.box_position", "Box Position:"), editor.box_position,
-                              lambda value: self._view_model.update_node_field("box_position", value),
-                              "count_tab.tooltip.box_position")
+        cluster_edit = self._make_length_edit(editor.total_cab_length, editor.identifier_options,
+                                           lambda value: self._view_model.update_node_field("total_cab_length", value),
+                                           "count_tab.tooltip.total_cab_length")
+        self.register_voltage_field("total_cab_length", cluster_edit)
+        form.addRow(tr("count_tab.form.total_cab_length", "Total CAB Length:"), cluster_edit)
+        self._bind_float_edit(form, tr("count_tab.form.special_row", "Special Row:"), editor.special_row,
+                              lambda value: self._view_model.update_node_field("special_row", value),
+                              "count_tab.tooltip.special_row")
         self._properties_layout.addWidget(group)
 
     # -- Row editor ---------------------------------------------------

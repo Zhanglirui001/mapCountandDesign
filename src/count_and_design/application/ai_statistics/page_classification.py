@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import ExecutionConfig
+
+from count_and_design.application.config import (
+    DrawingClassificationConfig,
+    RenderConfig,
+)
+
 from collections.abc import Callable, Mapping
 from concurrent.futures import (
     FIRST_COMPLETED,
@@ -19,13 +26,13 @@ from typing import Protocol
 
 from PIL import Image
 
-from count_and_design.application.config import DrawingClassificationConfig
 
 from ..ai.embedding import EmbeddingClient, EmbeddingResult, create_embedding_client
 from .category_vectors import (
     CategoryVectors,
     DrawingPageMatch,
     bundled_category_index,
+    category_index_for_eor,
     match_drawing_page,
 )
 from .models import (
@@ -35,18 +42,7 @@ from .models import (
     PageClassificationResult,
     SourceReference,
 )
-from .pdf_rendering import (
-    CLASSIFICATION_MAX_SIZE,
-    PAGE_RENDER_HEIGHT,
-    PAGE_RENDER_WIDTH,
-    RenderedClassificationPage,
-    initialize_pdf_render_worker,
-    pdf_page_count,
-    placeholder_thumbnail_png,
-    process_memory_mb,
-    render_classification_page,
-    render_classification_page_worker,
-)
+from .pdf_rendering import RenderedClassificationPage, initialize_pdf_render_worker, pdf_page_count, placeholder_thumbnail_png, process_memory_mb, render_classification_page, render_classification_page_worker
 
 
 Agent1ProgressCallback = Callable[[int, int], None]
@@ -147,12 +143,16 @@ class EmbeddingPageClassificationProvider:
         render_processes: int | None = None,
         embedding_concurrency: int | None = None,
         max_in_flight: int | None = None,
-        classification_max_size: int = CLASSIFICATION_MAX_SIZE,
+        classification_max_size: int | None = None,
         # Deprecated compatibility alias for embedding_concurrency.
         max_workers: int | None = None,
-        render_width: int = PAGE_RENDER_WIDTH,
-        render_height: int = PAGE_RENDER_HEIGHT,
+        render_width: int | None = None,
+        render_height: int | None = None,
     ) -> None:
+        _render_config = RenderConfig.from_env()
+        classification_max_size = _render_config.render_classification_width if classification_max_size is None else classification_max_size
+        render_width = _render_config.render_page_width if render_width is None else render_width
+        render_height = _render_config.render_page_height if render_height is None else render_height
         self._client = client
         self._library = library
         self._min_score = min_score
@@ -171,6 +171,7 @@ class EmbeddingPageClassificationProvider:
         *,
         on_progress: Agent1ProgressCallback | None = None,
         is_cancelled: Agent1CancellationCheck | None = None,
+        eor: str = "",
     ) -> PageClassificationResult:
         try:
             actual_page_count = pdf_page_count(pdf_path)
@@ -179,7 +180,7 @@ class EmbeddingPageClassificationProvider:
                     "PDF page count changed after upload."
                 )
             client = self._client or create_embedding_client()
-            library = self._library or bundled_category_index()
+            library = category_index_for_eor(self._library or bundled_category_index(), eor)
             classification_config = DrawingClassificationConfig.from_env()
             min_score = (
                 self._min_score
@@ -240,6 +241,7 @@ class EmbeddingPageClassificationProvider:
     ) -> PageClassificationResult:
         """Bounded multi-process render and threaded embedding pipeline."""
 
+        poll_interval = ExecutionConfig.from_env().agent1_poll_interval_seconds
         pipeline_started = perf_counter()
         pages: list[PageClassification | None] = [None] * page_count
         thumbnails: dict[int, bytes] = {}
@@ -304,7 +306,7 @@ class EmbeddingPageClassificationProvider:
                 pending = set(render_futures) | set(embedding_futures)
                 if not pending:
                     continue
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                done, _ = wait(pending, timeout=poll_interval, return_when=FIRST_COMPLETED)
                 for future in done:
                     if future in render_futures:
                         page_index = render_futures.pop(future)
@@ -436,9 +438,11 @@ def _average(values: list[float]) -> float:
     return sum(values) / len(values) if values else 0.0
 
 
-def _is_visually_blank(png: bytes, *, white_threshold: int = 250) -> bool:
+def _is_visually_blank(png: bytes, *, white_threshold: int | None = None) -> bool:
     """Return whether a rendered page contains no meaningful visible pixels."""
 
+    from count_and_design.application.config import RenderConfig
+    white_threshold = RenderConfig.from_env().classification_white_threshold if white_threshold is None else white_threshold
     with Image.open(BytesIO(png)) as image:
         with image.convert("RGB") as rgb_image:
             extrema = rgb_image.getextrema()

@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import re
 from typing import Any
+from ....models.drawing_scale import DrawingScale
+from ..counts import Count, parse_count
 
 from .contracts import (
     InvExpectedStringCount,
@@ -26,6 +28,7 @@ class Agent2ElementContract:
     default_offset_snap_step_strings: float = 1.0
     inv_settings: tuple[InvRecognitionSettings, ...] = ()
     inv_string_counts: tuple[InvExpectedStringCount, ...] = ()
+    page_scales: tuple[DrawingScale, ...] = ()
 
     @classmethod
     def from_mapping(cls, payload: Mapping[str, Any]) -> "Agent2ElementContract":
@@ -42,7 +45,7 @@ class Agent2ElementContract:
                 strings_per_tracker=int(
                     _mapping(item, "tracker_definitions[]")["strings_per_tracker"]
                 ),
-                total_count=int(
+                total_count=_required_count(
                     _mapping(item, "tracker_definitions[]").get("total_count", 0)
                 ),
                 panel_label=str(
@@ -86,6 +89,7 @@ class Agent2ElementContract:
             default_offset_snap_step_strings=default_step,
             inv_settings=inv_settings,
             inv_string_counts=inv_string_counts_from_mapping(payload),
+            page_scales=tuple(DrawingScale.from_dict(item) for item in payload.get("page_scales", ())),
         )
 
     @classmethod
@@ -126,7 +130,7 @@ class Agent2ElementContract:
             panel_label = ""
             if isinstance(module_counts, Mapping):
                 for column_id, count in module_counts.items():
-                    if not isinstance(count, int):
+                    if not isinstance(count, (int, float)):
                         continue
                     column = module_columns.get(str(column_id), {})
                     panel_label = str(
@@ -141,7 +145,7 @@ class Agent2ElementContract:
                 TrackerDefinition(
                     code=code,
                     strings_per_tracker=strings_per_tracker,
-                    total_count=total if isinstance(total, int) else 0,
+                    total_count=total if isinstance(total, (int, float)) else 0,
                     panel_label=panel_label,
                 )
             )
@@ -208,7 +212,7 @@ def inv_string_counts_from_overall_site(
                 columns.append(
                     InvStringCountColumn(
                         label=label,
-                        count=_optional_int(getattr(item, "count", None)),
+                        count=parse_count(getattr(item, "count", None)),
                         column_index=int(getattr(item, "column_index", 0) or 0),
                     )
                 )
@@ -227,7 +231,7 @@ def inv_string_counts_from_mapping(
             columns=tuple(
                 InvStringCountColumn(
                     label=str(_mapping(column, "columns[]").get("label", "")).strip(),
-                    count=_optional_int(_mapping(column, "columns[]").get("count")),
+                    count=parse_count(_mapping(column, "columns[]").get("count")),
                     column_index=int(
                         _mapping(column, "columns[]").get("column_index", 0) or 0
                     ),
@@ -243,13 +247,11 @@ def inv_string_counts_from_mapping(
     )
 
 
-def _optional_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value
-    text = str(value).strip().replace(",", "")
-    return int(text) if text.isdigit() else None
+def _required_count(value: Any) -> Count:
+    count = parse_count(value)
+    if count is None:
+        raise ValueError("Tracker total_count must be a finite, non-negative number.")
+    return count
 
 
 def _mapping(value: Any, label: str) -> Mapping[str, Any]:

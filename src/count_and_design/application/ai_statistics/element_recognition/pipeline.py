@@ -5,7 +5,7 @@ from inspect import isgenerator
 from threading import Lock
 
 
-def submit_page(pool: ThreadPoolExecutor, function, *args) -> Future:
+def submit_page(pool: ThreadPoolExecutor, function, *args, first_resume_pool=None) -> Future:
     """Run a page generator without parking a worker on yielded futures.
 
     Stages yield a tuple of dependencies. Their results (including errors) are
@@ -16,17 +16,17 @@ def submit_page(pool: ThreadPoolExecutor, function, *args) -> Future:
     lock = Lock()
     stages = None
 
-    def schedule():
+    def schedule(executor=pool):
         with lock:
             if result.done():
                 return
             try:
-                pool.submit(advance)
+                executor.submit(advance)
             except RuntimeError as exc:
                 result.set_exception(exc)
 
     def advance():
-        nonlocal stages
+        nonlocal stages, first_resume_pool
         if result.done():
             return
         try:
@@ -49,6 +49,10 @@ def submit_page(pool: ThreadPoolExecutor, function, *args) -> Future:
                     result.set_exception(exc)
             return
 
+        # Dispatch provider work as soon as the first dependency resolves,
+        # even when all page workers are decoding later drawings.
+        resume_pool = first_resume_pool or pool
+        first_resume_pool = None
         remaining = len(dependencies)
         dependency_lock = Lock()
 
@@ -58,7 +62,7 @@ def submit_page(pool: ThreadPoolExecutor, function, *args) -> Future:
                 remaining -= 1
                 last = remaining == 0
             if last:
-                schedule()
+                schedule(resume_pool)
 
         if not dependencies:
             schedule()

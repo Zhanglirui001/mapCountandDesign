@@ -24,10 +24,6 @@ _ERROR_KEYS: dict[PdfUploadError, tuple[str, str]] = {
         "ai_statistics.upload_error.pdf_encrypted",
         "The PDF is encrypted or password protected.",
     ),
-    PdfUploadError.FILE_TOO_LARGE: (
-        "ai_statistics.upload_error.file_too_large",
-        "The file exceeds the maximum upload size.",
-    ),
     PdfUploadError.NO_READABLE_PAGES: (
         "ai_statistics.upload_error.no_readable_pages",
         "No readable pages were found in the PDF.",

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import YoloRuntimeConfig
+
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -26,15 +28,18 @@ class YoloClient:
         cls,
         *,
         model_dir: str | Path | None = None,
-        confidence: float = 0.25,
+        confidence: float | None = None,
         iou: float | None = None,
+        max_det: int | None = None,
         device: str | None = None,
     ) -> "YoloClient":
+        confidence = YoloRuntimeConfig.from_env().yolo_confidence if confidence is None else confidence
         return cls(
             create_yolo_router(
                 model_dir,
                 confidence=confidence,
                 iou=iou,
+                max_det=max_det,
                 device=device,
             )
         )
@@ -48,10 +53,10 @@ class YoloClient:
 
         self._router.warmup()
 
-    def configure_parallelism(self, page_count: int) -> tuple[int, int]:
-        """Configure bounded CPU inference pools for an Agent3 run."""
+    def configure_parallelism(self, page_count: int, *, cpu_threads: int | None = None) -> tuple[int, int]:
+        """Configure CPU concurrency; GPU detectors retain one session per model."""
 
-        return self._router.configure_parallelism(page_count)
+        return self._router.configure_parallelism(page_count, cpu_threads=cpu_threads) if cpu_threads is not None else self._router.configure_parallelism(page_count)
 
     def detect(
         self,
@@ -59,7 +64,9 @@ class YoloClient:
         *,
         model_type: YoloModelType = BOX_MODEL_TYPE,
         confidence: float | None = None,
+        opencv_letterbox: bool = False,
     ) -> YoloResult:
+        options = {"opencv_letterbox": True} if opencv_letterbox else {}
         return YoloResult(
             model_type=str(model_type),
             model_path=str(self._router.model_path_for(model_type)),
@@ -68,6 +75,7 @@ class YoloClient:
                 model_type,
                 image,
                 confidence=confidence,
+                **options,
             ),
         )
 

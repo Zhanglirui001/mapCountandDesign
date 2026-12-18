@@ -405,6 +405,7 @@ class ProjectTypeEdit(QComboBox):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
+        disable_combo_scroll(self)
         self.addItems(["IBEX", "LYNX"])
         # The owning model is the source of truth.  Do not silently display the
         # first option before set_value() receives the stored value.

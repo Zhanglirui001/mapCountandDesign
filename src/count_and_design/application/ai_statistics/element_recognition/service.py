@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import (
+    Agent3RuntimeConfig,
+    GeometryConfig,
+    ProviderRuntimeConfig,
+    RenderConfig,
+    YoloDetectionConfig,
+    YoloRuntimeConfig,
+)
+
+
+from functools import partial
+from types import SimpleNamespace
+
 import logging
 import os
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from dataclasses import replace
 from io import BytesIO
-from statistics import mean, median
+from pathlib import Path
+from statistics import mean
 from time import perf_counter
-from threading import Lock, current_thread
+from threading import Lock
 from typing import Callable
 
 from PIL import Image
@@ -22,8 +36,18 @@ from ...ai import (
     DetectionResult,
     YoloClient,
 )
-from ...ai.llm.providers import QwenLlmProvider
-from ...ai.yolo import BOX_MODEL_TYPE, TRACKER_MODEL_TYPE
+from ...ai.llm.providers import OpenRouterLlmProvider, QwenLlmProvider
+from ...ai.llm.providers.openrouter_runtime import openrouter_concurrency
+from ...ai.yolo import (
+    BOX_MODEL_FILENAME,
+    BOX_MODEL_TYPE,
+    TRACKER_MODEL_FILENAME,
+    TRACKER_MODEL_TYPE,
+    YoloDetectorRouter,
+    default_yolo_configs,
+)
+from ...ai.yolo.runtime import MATCHLINE_MODEL_TYPE
+from ...config import SystemOneNodeConfig
 from ...ordering import natural_text_key
 from ..models import (
     DetectionAnnotation,
@@ -37,13 +61,16 @@ from ..models import (
     SourceReference,
     TrackerQuantity,
 )
+from ..pdf_rendering import render_high_resolution_page_image
 from .block_diagram_table import (
+    BlockDiagramTableError,
     BlockDiagramTableRecognizer,
     BlockDiagramTableResult,
     TableLocation,
 )
 from .block_diagram_table.common import bbox_to_pixels
 from .contracts import (
+    AGENT3_LYNX_EVIDENCE_STEPS,
     Agent3Cancelled,
     Agent3Error,
     Agent3ProgressUpdate,
@@ -57,38 +84,28 @@ from .contracts import (
     NodeStringTableRow,
     PanelOrientation,
     RecognitionIssue,
-    RecognitionIssueSeverity,
+    RecognitionIssueLevel,
     TrackerDefinition,
 )
-from .issues import IssueCode, create_issue
-from .issue_review import node_name_issues, refresh_review_issues, with_issues
-from .geometry import (
-    TRACKER_LENGTH_TOLERANCE,
-    TrackerLengthSample,
-    axis_center,
-    assign_boxes_to_nodes,
-    assign_parent,
-    center,
-    check_tracker_lengths,
-    classify_trackers,
-    format_length,
-    group_rows,
-    interval_gap,
-    long_side,
-    polarity_for_side,
-    short_side,
-    snap_positive,
+from .issues import NODE_GEOMETRY_ISSUE_CODES, IssueCode, create_issue
+from .matchline import LAYOUTS_KEY, project_geometry
+from .box_review import current_box_issues
+from .issue_review import (
+    annotate_duplicate_inv_names,
+    annotate_node_row_pitch_outliers,
+    node_name_issues,
+    refresh_review_issues,
+    with_issues,
 )
+from .geometry import intersection_over_union as _intersection_over_union, TrackerLengthOutlier, TrackerLengthSample, axis_center, assign_boxes_to_nodes, assign_parent, center, check_tracker_lengths, classify_trackers, format_length, group_rows, interval_gap, long_side, polarity_for_side, row_alignment_bounds, snap_positive
 from .debug_export import (
     bbox_debug_dict,
     detection_result_debug_dict,
     input_image_debug_dict,
+    source_file_name,
     table_result_debug_dict,
 )
 from .node_label import (
-    NodeNameReviewCandidate,
-    NodeNameReviewError,
-    NodeNameReviewer,
     NodeNameRecognizer,
     _collect_node_crop_text,
     _equipment_signature,
@@ -99,8 +116,12 @@ from .node_label import (
     _normalize_name,
 )
 from .pipeline import submit_page
-from .review import summarize_node_rows
-from .inv_name_matching import best_agent2_inv_match, match_inv_names
+from .review import recalculate_node, summarize_node_rows
+from .inv_name_matching import (
+    best_agent2_inv_match,
+    inv_identity_key as _inv_key,
+    match_inv_names,
+)
 
 
 ProgressCallback = Callable[[int, int], None]
@@ -108,16 +129,15 @@ CancellationCheck = Callable[[], bool]
 
 logger = logging.getLogger(__name__)
 
-# Network-bound Node-name/table requests run concurrently. The local Qwen
-# deployment is sized for 32 parallel Node crops; AGENT3_IO_WORKERS remains an
-# escape hatch for smaller deployments. Full-page table parses have a separate
-# lane so they never head-of-line-block the small Qwen vision requests.
-DEFAULT_IO_WORKERS = 32
+# The local Qwen deployment is sized for 32 parallel Node crops;
+# AGENT3_IO_WORKERS controls non-OpenRouter providers. OpenRouter's table and
+# Node lanes can each borrow its shared process-wide HTTP budget instead.
+
 
 # Page workers bound decoded RGB drawings and local preparation. Network
 # waits suspend the page after its crops have been compressed and the full
 # bitmap released, allowing later pages to use the same workers.
-DEFAULT_PAGE_WORKERS = 2
+
 
 # Detection runs on one shared downscaled copy: the bundled models export
 # fixed square inputs (tracker 2560px, box 3072px), so a full 6000x9000
@@ -126,115 +146,51 @@ DEFAULT_PAGE_WORKERS = 2
 # input keeps detection information identical while removing those copies;
 # detections are mapped back to page coordinates. Overrideable through
 # AGENT3_YOLO_MAX_SIDE.
-DEFAULT_DETECT_MAX_SIDE = 3072
+
 
 # Claude receives the crop in its original drawing orientation only. Rotating
 # a crop can change the visual reading order and was explicitly removed from
 # the Agent3 contract.
 DEFAULT_NODE_OCR_ORIENTATIONS = 1
 
-# Agent3 should surface duplicate/ambiguous YOLO boxes well before the draft
-# reaches validation. The comparison is deliberately stricter than the
-# detector's own NMS setting: any surviving same-kind pair above 30% IoU is
-# review-worthy, while a pair exactly at the boundary is accepted.
-OVERLAP_ISSUE_IOU_THRESHOLD = 0.30
-
-
 def _resolve_io_workers(io_workers: int | None) -> int:
     if io_workers is not None and io_workers > 0:
         return io_workers
-    from count_and_design.application.env import env_int_or_none
 
-    configured = env_int_or_none("AGENT3_IO_WORKERS", None)
-    if configured is not None and configured > 0:
-        return configured
-    return DEFAULT_IO_WORKERS
+
+    return Agent3RuntimeConfig.from_env().agent3_io_workers
 
 
 def _resolve_detect_max_side(detect_max_side: int | None) -> int:
     if detect_max_side is not None and detect_max_side > 0:
         return detect_max_side
-    from count_and_design.application.env import env_int_or_none
 
-    configured = env_int_or_none("AGENT3_YOLO_MAX_SIDE", None)
-    if configured is not None and configured > 0:
-        return configured
-    return DEFAULT_DETECT_MAX_SIDE
+
+    return YoloRuntimeConfig.from_env().agent3_yolo_max_side
 
 
 def _resolve_page_workers(page_workers: int | None) -> int:
     if page_workers is not None:
         return max(1, int(page_workers))
-    from count_and_design.application.env import env_int_or_none
-
-    configured = env_int_or_none("AGENT3_PAGE_WORKERS", None)
-    if configured is not None and configured > 0:
-        return configured
-    return DEFAULT_PAGE_WORKERS
 
 
-def _resolve_grayscale(grayscale: bool | None) -> bool:
-    if grayscale is not None:
-        return grayscale
-    from count_and_design.application.config import Agent3ImageConfig
-
-    return Agent3ImageConfig.from_env().grayscale_enabled
+    return Agent3RuntimeConfig.from_env().agent3_page_workers
 
 
-def _resolve_line_enhance(line_enhance: bool | None) -> bool:
-    if line_enhance is not None:
-        return line_enhance
-    from count_and_design.application.config import Agent3ImageConfig
-
-    return Agent3ImageConfig.from_env().line_enhance_enabled
-
-
-def _resolve_node_review_enabled(node_name_review_enabled: bool | None) -> bool:
-    """Resolve the page-level Node-name review switch (enabled by default)."""
-
-    if node_name_review_enabled is not None:
-        return bool(node_name_review_enabled)
-    # Load the env file like every other config resolver does.  Reading
-    # os.environ directly made the value depend on whether some earlier
-    # config object happened to load .env first in the process.
-    from count_and_design.application.env import env_bool, load_env_file
-
-    load_env_file()
-    return env_bool("AGENT3_NODE_REVIEW_ENABLED", True)
-
-
-def prepare_agent3_page_image(
-    loaded: Image.Image,
-    *,
-    grayscale: bool = False,
-    line_enhance: bool = False,
-) -> Image.Image:
-    image = loaded.convert("RGB")
-    if line_enhance:
-        from .line_enhance import enhance_line_image
-
-        return enhance_line_image(image)
-    if grayscale:
-        image = image.convert("L").convert("RGB")
-    return image
+def prepare_agent3_page_image(loaded: Image.Image) -> Image.Image:
+    return loaded.convert("RGB")
 
 
 def encode_agent3_page_png(
     image_bytes: bytes,
     *,
     max_side: int | None = None,
-    grayscale: bool = False,
-    line_enhance: bool = False,
 ) -> bytes:
     with Image.open(BytesIO(image_bytes)) as loaded:
         needs_resize = max_side is not None and max(loaded.size) > max_side
-        if not grayscale and not line_enhance and not needs_resize:
+        if not needs_resize:
             return image_bytes
-        image = prepare_agent3_page_image(
-            loaded,
-            grayscale=grayscale,
-            line_enhance=line_enhance,
-        )
+        image = prepare_agent3_page_image(loaded)
     if max_side is not None and max(image.size) > max_side:
         image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
     output = BytesIO()
@@ -249,6 +205,8 @@ def _report_step(
     status: str,
     page_number: int | None = None,
     detail: str = "",
+    *,
+    fraction: float | None = None,
 ) -> None:
     if callback is not None:
         callback(
@@ -257,7 +215,8 @@ def _report_step(
                 status=status,
                 page_number=page_number,
                 detail=detail,
-                worker_name=current_thread().name,
+                worker_name=f"{step}:{page_number}",
+                fraction=fraction,
             )
         )
 
@@ -265,48 +224,61 @@ def _report_step(
 def annotate_tracker_length_outliers(
     result: ElementRecognitionResult,
     definitions: tuple[TrackerDefinition, ...],
-    tolerance: float = TRACKER_LENGTH_TOLERANCE,
+    tolerance: float | None = None,
 ) -> ElementRecognitionResult:
     """Warn on Trackers whose length contradicts their classification.
 
-    Tracker classification runs per Node, but one string's length is an INV
-    property: the same physical string length has to explain every Node's
-    Trackers, so the check aggregates the whole merged INV. Each outlying
-    Tracker detection carries the warning code, which lets the preview
-    canvas draw that box in the issue color and the issue list navigate to
-    it.
+    Tracker classification runs per Node and uses the enclosing INV's length
+    reference. Report one issue per Node and mark every affected detection,
+    including original fragments of any reconstructed Tracker.
     """
 
+    tolerance = GeometryConfig.from_env().agent3_tracker_length_tolerance if tolerance is None else tolerance
     trackers_by_parent: dict[str, list[ElementDetection]] = {}
-    page_by_entity: dict[str, int] = {}
+    source_trackers: dict[str, ElementDetection] = {}
     for page in result.pages:
         for detection in page.detections:
-            if detection.kind != "Tracker" or not detection.parent_id:
+            if detection.kind != "Tracker":
                 continue
-            trackers_by_parent.setdefault(detection.parent_id, []).append(
-                detection
-            )
-            page_by_entity[detection.entity_id] = detection.page_number
+            if detection.parent_id:
+                trackers_by_parent.setdefault(detection.parent_id, []).append(detection)
+            source_trackers[detection.entity_id] = detection
     issues = [
         issue for issue in result.all_issues
         if issue.code != IssueCode.TRACKER_LENGTH_OUTLIER.value
     ]
     for inv in result.reviewed_tree.invs:
         samples: list[TrackerLengthSample] = []
+        sample_sources: dict[str, tuple[str, ...]] = {}
+        sample_nodes: dict[str, str] = {}
         for node in inv.nodes:
             trackers = trackers_by_parent.get(node.recognition_id, [])
-            if not trackers or node.ocr_string_count <= 0:
+            target_strings = node.ocr_string_count
+            sources = {t.entity_id: (t.entity_id,) for t in trackers}
+            if "rows" in node.manual_fields:
+                from .matchline import node_geometry
+                from .review import summarize_node_rows
+                if node.recognition_id in result.raw.get("matchline_layouts", {}):
+                    geometry = node_geometry(result, node)
+                    trackers, sources = geometry.trackers, geometry.source_ids
+                target_strings, quantities = summarize_node_rows(node, tracker_definitions=definitions)
+                if sum(q.tracker_count for q in quantities) != len(trackers):
+                    # Count validation reports this conflict. It cannot provide
+                    # a defensible per-Tracker length classification yet.
+                    continue
+            if not trackers or target_strings <= 0:
                 continue
-            # Re-run the same classification the Node was built from. Its
-            # inputs (Tracker order, OCR count, definitions) are stable, so
-            # the assignment matches the reviewed Rows exactly.
+            # Reviewed Rows supply the classification total after a manual
+            # repair. Keep the OCR count intact for independent balance checks.
             classification = classify_trackers(
                 [tracker.bbox for tracker in trackers],
-                node.ocr_string_count,
+                target_strings,
                 definitions,
             )
             if classification is None:
                 continue
+            sample_sources.update(sources)
+            sample_nodes.update((tracker.entity_id, node.recognition_id) for tracker in trackers)
             samples.extend(
                 TrackerLengthSample(
                     tracker.entity_id,
@@ -318,28 +290,36 @@ def annotate_tracker_length_outliers(
                     classification.definition_indexes,
                 )
             )
+        outliers_by_node: dict[str, list[TrackerLengthOutlier]] = defaultdict(list)
         check = check_tracker_lengths(samples, tolerance)
         for outlier in check.outliers:
-            sample = outlier.sample
-            measured = long_side(sample.bbox)
-            deviation = (
-                abs(measured - outlier.expected_length) / outlier.expected_length
-            )
-            page_number = page_by_entity[sample.entity_id]
-            issues.append(
-                create_issue(
-                    IssueCode.TRACKER_LENGTH_OUTLIER,
-                    page_number=page_number,
-                    entity_id=sample.entity_id,
-                    bbox=sample.bbox,
-                    tracker_id=sample.entity_id,
-                    measured=measured,
-                    deviation=deviation,
-                    strings=sample.strings,
-                    expected_length=outlier.expected_length,
-                    inv_name=inv.name or '?',
-                )
-            )
+            outliers_by_node[sample_nodes[outlier.sample.entity_id]].append(outlier)
+        for node in inv.nodes:
+            outliers = outliers_by_node.get(node.recognition_id)
+            if not outliers:
+                continue
+            details = []
+            for outlier in outliers:
+                sample = outlier.sample
+                measured = long_side(sample.bbox)
+                details.append({
+                    "tracker_ids": sample_sources[sample.entity_id],
+                    "measured": measured,
+                    "deviation": abs(measured - outlier.expected_length) / outlier.expected_length,
+                    "strings": sample.strings,
+                    "expected_length": outlier.expected_length,
+                })
+            first_source = source_trackers[sample_sources[outliers[0].sample.entity_id][0]]
+            issues.append(create_issue(
+                IssueCode.TRACKER_LENGTH_OUTLIER,
+                page_number=node.source.page_number or first_source.page_number,
+                entity_id=node.recognition_id,
+                bbox=node.source.bbox if node.source.page_number else first_source.bbox,
+                name=node.name,
+                count=len(outliers),
+                max_deviation=max(detail["deviation"] for detail in details),
+                outliers=details,
+            ))
     if tuple(issues) == result.all_issues:
         return result
     return with_issues(result, issues)
@@ -356,16 +336,19 @@ class Agent3ElementRecognizer:
         node_bedrock: object | None = None,
         *,
         node_qwen: QwenLlmProvider | None = None,
-        node_name_reviewer: NodeNameReviewer | None = None,
-        node_name_review_enabled: bool | None = None,
         io_workers: int | None = None,
         page_workers: int | None = None,
         detect_max_side: int | None = None,
         node_ocr_orientations: int | None = None,
-        grayscale: bool | None = None,
-        line_enhance: bool | None = None,
+        lynx_provider=None,
     ) -> None:
-        self._yolo = yolo or YoloClient.from_defaults()
+        if yolo is None:
+            configs = default_yolo_configs(
+                matchline_confidence=YoloDetectionConfig.from_env().matchline_confidence,
+            )
+            yolo = YoloClient(YoloDetectorRouter(configs))
+        self._yolo = yolo
+        self._detect_matchlines = MATCHLINE_MODEL_TYPE in getattr(yolo, "model_types", ())
         self._table_recognizer = table_recognizer or BlockDiagramTableRecognizer.from_env()
         # ``node_ocr`` remains injectable for deterministic tests. The
         # ``node_bedrock`` alias preserves source compatibility for callers
@@ -379,36 +362,13 @@ class Agent3ElementRecognizer:
             node_ocr=self._node_ocr,
             qwen=self._node_qwen,
         )
-        # Production runs always use the real table recognizer, so attach the
-        # page-level Claude review automatically and reuse its Bedrock client
-        # and transport limit when available. Tests/integrators that inject a
-        # lightweight table fake remain network-free unless they explicitly
-        # inject a reviewer too. ``AGENT3_NODE_REVIEW_ENABLED=false`` (or the
-        # constructor argument) disables the review stage entirely, so the
-        # preliminary per-crop readings can be measured on their own.
-        self._node_review_enabled = _resolve_node_review_enabled(
-            node_name_review_enabled
-        )
-        if not self._node_review_enabled:
-            self._node_name_reviewer = None
-        elif node_name_reviewer is not None:
-            self._node_name_reviewer = node_name_reviewer
-        elif isinstance(self._table_recognizer, BlockDiagramTableRecognizer):
-            self._node_name_reviewer = NodeNameReviewer(
-                bedrock=self._table_recognizer.bedrock,
-                max_transport_bytes=(
-                    self._table_recognizer.config.bedrock_max_transport_bytes
-                ),
-            )
-        else:
-            self._node_name_reviewer = None
         self._io_workers = _resolve_io_workers(io_workers)
         self._page_workers = _resolve_page_workers(page_workers)
         self._detect_max_side = _resolve_detect_max_side(detect_max_side)
-        self._grayscale = _resolve_grayscale(grayscale)
-        self._line_enhance = _resolve_line_enhance(line_enhance)
+        self._tracker_render_max_side = RenderConfig.from_env().agent3_tracker_render_max_side
         self._node_ocr_orientations = 1
         self._node_ocr_angles = (0,)
+        self._lynx_provider = lynx_provider
 
     def warmup(self, page_count: int | None = None) -> None:
         """Preload the local YOLO runtime before the first recognition.
@@ -431,6 +391,7 @@ class Agent3ElementRecognizer:
         on_progress: ProgressCallback | None = None,
         on_step: Agent3StepCallback | None = None,
         is_cancelled: CancellationCheck | None = None,
+        on_partial: Callable[[ElementRecognitionResult], None] | None = None,
     ) -> ElementRecognitionResult:
         _validate_request(request)
         return self.recognize_stream(
@@ -439,6 +400,7 @@ class Agent3ElementRecognizer:
             on_progress=on_progress,
             on_step=on_step,
             is_cancelled=is_cancelled,
+            on_partial=on_partial,
         )
 
     def recognize_stream(
@@ -449,15 +411,25 @@ class Agent3ElementRecognizer:
         on_progress: ProgressCallback | None = None,
         on_step: Agent3StepCallback | None = None,
         is_cancelled: CancellationCheck | None = None,
+        on_partial: Callable[[ElementRecognitionResult], None] | None = None,
     ) -> ElementRecognitionResult:
         """Recognize pages while an upstream renderer is still producing them."""
 
+        from ..timing import StageTimeline
+        timeline = StageTimeline()
+        step_callback = on_step
+        def trace_step(update):
+            timeline.observe(update)
+            if step_callback is not None:
+                step_callback(update)
+        on_step = trace_step
         _validate_request_metadata(request)
         settings = {_inv_key(item.inv_name): item for item in request.inv_settings}
         identifiers, definition_identifiers = _length_identifiers(
             request.tracker_definitions
         )
-        total = len(request.pages) * 5
+        lynx_mode = request.project_type in {"LYNX", "LYNX Plus Cluster"}
+        total = len(request.pages) * (6 if lynx_mode else 5)
         completed = 0
         page_results: list[ElementPageResult] = []
         invs: list[InvDraft] = []
@@ -488,28 +460,75 @@ class Agent3ElementRecognizer:
                 and len(configured) == 2
             ):
                 yolo_workers, yolo_threads = configured
+
+
+        table_provider = getattr(self._table_recognizer, "glm", None)
+        table_config = getattr(self._table_recognizer, "config", None)
+        table_strategy = table_config.strategy if table_config is not None else None
+        table_uses_openrouter = isinstance(table_provider, OpenRouterLlmProvider) or (
+            table_provider is None and str(table_strategy).endswith("_glm")
+        )
+        node_reading = self._node_names.provider
+        node_provider = self._node_names.qwen
+        # System One limits its own concurrent requests. Its No Match fallback uses
+        # the shared OpenRouter runtime from the same Node worker.
+        nodes_use_systemone = (
+            self._node_ocr is None and node_reading == "systemone"
+        )
+        nodes_use_openrouter = (
+            self._node_ocr is None
+            and (
+                nodes_use_systemone
+                or isinstance(node_provider, OpenRouterLlmProvider)
+                or (
+                    node_provider is None
+                    and ProviderRuntimeConfig.from_env().llm_provider.strip().lower()
+                    == "openrouter"
+                )
+            )
+        )
+        openrouter_workers = (
+            openrouter_concurrency()
+            if table_uses_openrouter or nodes_use_openrouter else 0
+        )
+        # The candidate-scoring lane has its own in-flight budget, and its
+        # pool must be able to fill it: on the hosted gateway that is the same
+        # 300-way fan-out the OpenRouter lanes use, on one GPU it stays small.
+        systemone_workers = (
+            SystemOneNodeConfig.concurrency_from_env()
+            if nodes_use_systemone else 0
+        )
+        # Both lanes can borrow the entire OpenRouter budget. The shared HTTP
+        # runtime limits their combined active requests, including fallbacks.
         table_workers = min(
             len(ordered_pages),
-            max(1, self._io_workers // 2),
+            openrouter_workers if table_uses_openrouter else max(1, self._io_workers // 2),
         )
-        ocr_workers = max(1, self._io_workers)
+        if nodes_use_systemone:
+            ocr_workers = systemone_workers
+        elif nodes_use_openrouter:
+            ocr_workers = openrouter_workers
+        else:
+            ocr_workers = max(1, self._io_workers)
         logger.info(
             "agent3.start pages=%s steps=%d io_workers=%d table_workers=%d "
-            "page_workers=%d "
+            "page_workers=%d openrouter_workers=%d systemone_workers=%d "
             "ocr_workers=%d yolo_workers=%d yolo_threads=%d "
             "detect_max_side=%d node_ocr_orientations=%d "
-            "node_review=%s trackers=%d expected_invs=%d",
+            "node_reading=%s trackers=%d expected_invs=%d",
             [page.page_number for page in ordered_pages],
             total,
             self._io_workers,
             table_workers,
             page_workers,
+            openrouter_workers,
+            systemone_workers,
             ocr_workers,
             yolo_workers,
             yolo_threads,
             self._detect_max_side,
             self._node_ocr_orientations,
-            "on" if self._node_review_enabled else "off",
+            node_reading,
             len(request.tracker_definitions),
             len(request.expected_inv_names),
         )
@@ -531,12 +550,127 @@ class Agent3ElementRecognizer:
         detection_pool = ThreadPoolExecutor(
             max_workers=2 * page_workers, thread_name_prefix="agent3-detect",
         )
-        review_pool = ThreadPoolExecutor(
-            max_workers=table_workers, thread_name_prefix="agent3-review",
+        lynx_pool = ThreadPoolExecutor(
+            max_workers=min(len(ordered_pages), self._io_workers), thread_name_prefix="agent3-lynx",
         )
         expected_page_numbers = {page.page_number for page in ordered_pages}
         seen_page_numbers: set[int] = set()
         page_futures: dict[Future, int] = {}
+        lynx_futures: dict[int, Future] = {}
+        scales = {scale.page_number: scale for scale in request.page_scales}
+        lynx_provider = self._lynx_provider
+        if lynx_mode and lynx_provider is None:
+            from .lynx_providers import default_lynx_provider
+            lynx_provider = default_lynx_provider(page_scales=request.page_scales)
+        from .lynx_providers import CompositeLynxPageProvider, TiledCabDetector
+        filter_cab = (lynx_mode and isinstance(lynx_provider, CompositeLynxPageProvider)
+                      and isinstance(lynx_provider.cab, TiledCabDetector))
+        lynx_reports_steps = lynx_mode and hasattr(lynx_provider, "on_step")
+        if lynx_reports_steps:
+            lynx_provider.on_step = on_step
+
+        def finish_page(page_future, evidence_future):
+            yield (page_future, evidence_future) if evidence_future is not None else (page_future,)
+            page_output, inv, family, page_debug = page_future.result()
+            page_debug = dict(page_debug)
+            scale = None
+            if evidence_future is not None:
+                from .cab_contracts import LynxPageEvidence
+                from .lynx_service import prepare_lynx_page
+                try:
+                    evidence = evidence_future.result()
+                except Exception as exc:
+                    evidence = LynxPageEvidence(page_output.page_number, page_output.image_width, page_output.image_height)
+                    page_output = replace(page_output, issues=(*page_output.issues, create_issue(
+                        IssueCode.LYNX_PROVIDER_UNAVAILABLE, page_number=page_output.page_number,
+                        entity_id=f"p{page_output.page_number}:provider", detail=str(exc),
+                        component="provider", error_type="service")))
+                if not lynx_reports_steps:
+                    for step in AGENT3_LYNX_EVIDENCE_STEPS:
+                        _report_step(on_step, step, "completed", page_output.page_number)
+                if page_output.page_number in scales:
+                    evidence = replace(evidence, scale=scales[page_output.page_number])
+                lynx_debug = {}
+                _report_step(on_step, "lynx_geometry", "running", page_output.page_number)
+                try:
+                    page_output, inv, scale = prepare_lynx_page(
+                        page_output, inv, evidence, request.tracker_definitions, debug=lynx_debug,
+                    )
+                except BaseException:
+                    _report_step(on_step, "lynx_geometry", "failed", page_output.page_number)
+                    raise
+                _report_step(on_step, "lynx_geometry", "completed", page_output.page_number)
+                page_debug.update(page_number=page_output.page_number, lynx=lynx_debug)
+                page_debug.setdefault("yolo_box_detection", {}).update(
+                    status="skipped", reason="LYNX uses the Label-Box provider.")
+                family = "LBD"
+                checkpoint(True)
+            return page_output, inv, family, page_debug, scale
+
+        ready_futures = {}
+        partial_lock = Lock()
+        partial_pages = {}
+        final_pages = set()
+        region_evidence = {}
+        pages_by_number = {}
+        region_updates_pending = set()
+
+        def publish_draft(output, inv, family, scale, *, final=False):
+            if on_partial is None:
+                return
+            with partial_lock:
+                if not final and output.page_number in final_pages:
+                    return
+                if final:
+                    final_pages.add(output.page_number)
+                partial_pages[output.page_number] = (output, inv, scale)
+                ordered = [partial_pages[n] for n in sorted(partial_pages)]
+                on_partial(ElementRecognitionResult(
+                    reviewed_tree=ReviewedTree(project_name=request.project_name,
+                        project_type="LYNX" if lynx_mode else "IBEX",
+                        length_identifiers=identifiers, invs=tuple(item[1] for item in ordered),
+                        page_scales=tuple(item[2] for item in ordered if item[2] is not None)),
+                    pages=tuple(item[0] for item in ordered), equipment_family=family,
+                    raw={"partial": True},
+                ))
+
+        def publish_region(number):
+            with partial_lock:
+                region_updates_pending.discard(number)
+                evidence = region_evidence.get(number)
+                future = pages_by_number.get(number)
+                if number in final_pages:
+                    return
+            if evidence is None or future is None or not future.done() or future.exception() is not None:
+                return
+            from .lynx_service import prepare_lynx_page
+            output, inv, _family, _debug = future.result()
+            if number in scales:
+                evidence = replace(evidence, scale=scales[number])
+            output, inv, scale = prepare_lynx_page(output, inv, evidence, request.tracker_definitions)
+            publish_draft(output, inv, "LBD", scale)
+
+        def region_ready(evidence):
+            if on_partial is None:
+                return
+            number = evidence.page_number
+            with partial_lock:
+                region_evidence[number] = evidence
+                if number in final_pages or number in region_updates_pending:
+                    return
+                region_updates_pending.add(number)
+            page_pool.submit(publish_region, number)
+
+        if lynx_mode and hasattr(lynx_provider, "on_partial"):
+            lynx_provider.on_partial = region_ready
+
+        def publish_partial(future):
+            if on_partial is None or future.cancelled() or future.exception() is not None:
+                return
+            output, inv, family, debug, scale = future.result()
+            publish_draft(output, inv, family, scale, final=True)
+        # In-memory callers may supply a display filename for debug exports.
+        request_pdf_path = request.pdf_path if request.pdf_path and Path(request.pdf_path).is_file() else ""
         try:
             checkpoint()
             for page in rendered_pages:
@@ -553,25 +687,21 @@ class Agent3ElementRecognizer:
                     raise Agent3Error(
                         f"Rendered Array Layout page {page.page_number} is empty."
                     )
-                # Optional grayscale for table OCR / Node crops. Line enhance is
-                # applied later only to Tracker/Box YOLO detection.
-                if self._grayscale:
-                    page = replace(
-                        page,
-                        png_bytes=encode_agent3_page_png(
-                            page.png_bytes,
-                            grayscale=True,
-                        ),
-                    )
                 seen_page_numbers.add(page.page_number)
+                if not page.pdf_path and request_pdf_path:
+                    page = replace(page, pdf_path=request_pdf_path)
                 table_future = table_pool.submit(
                     self._recognize_table,
                     page,
                     on_step,
                 )
+                tracker_boxes = Future() if filter_cab and page.pdf_path else None
+                recognize = partial(self._recognize_page, lynx_mode=True) if lynx_mode else self._recognize_page
+                if tracker_boxes is not None:
+                    recognize = partial(recognize, tracker_boxes=tracker_boxes)
                 future = submit_page(
                     page_pool,
-                    self._recognize_page,
+                    recognize,
                     page,
                     request.tracker_definitions,
                     definition_identifiers,
@@ -584,23 +714,40 @@ class Agent3ElementRecognizer:
                     table_future,
                     on_step,
                     detection_pool,
-                    review_pool,
+                    first_resume_pool=ocr_pool,
                 )
                 page_futures[future] = page.page_number
+                pages_by_number[page.page_number] = future
+                future.add_done_callback(lambda _future, number=page.page_number: publish_region(number))
+                if lynx_mode:
+                    provider = lynx_provider.recognize
+                    if tracker_boxes is not None:
+                        # Page preparation can fail or be cancelled before YOLO starts.
+                        future.add_done_callback(lambda _, boxes=tracker_boxes: boxes.cancel())
+                        provider = partial(provider, tracker_boxes=tracker_boxes)
+                    lynx_futures[page.page_number] = lynx_pool.submit(
+                        provider, replace(page, pdf_path=request.pdf_path or page.pdf_path),
+                    )
+                ready = submit_page(page_pool, finish_page, future, lynx_futures.get(page.page_number))
+                ready_futures[ready] = page.page_number
+                ready.add_done_callback(publish_partial)
 
             missing = expected_page_numbers - seen_page_numbers
             if missing:
                 pages = ", ".join(str(item) for item in sorted(missing))
                 raise Agent3Error(f"Agent3 renderer did not produce page(s): {pages}")
 
-            completed_pages: list[
-                tuple[ElementPageResult, InvDraft, str, dict[str, object]]
-            ] = []
-            for future in as_completed(page_futures):
+            completed_pages = []
+            for future in as_completed(ready_futures):
                 checkpoint()
                 completed_pages.append(future.result())
             completed_pages.sort(key=lambda item: item[0].page_number)
-            for page_output, inv, family, page_debug in completed_pages:
+            for page_output, inv, family, page_debug, scale in completed_pages:
+                if lynx_mode:
+                    if scale is not None:
+                        scales[scale.page_number] = scale
+                    else:
+                        scales.pop(page_output.page_number, None)
                 page_results.append(page_output)
                 invs.append(inv)
                 debug_pages.append(page_debug)
@@ -609,14 +756,17 @@ class Agent3ElementRecognizer:
         finally:
             for future in page_futures:
                 future.cancel()
-            # Running HTTP/inference calls cannot be force-cancelled. Keep the
-            # Agent3 QThread alive until they finish so a retry cannot overlap
-            # hidden work from the previous run and retain its page bitmaps.
+            # In-process callers finish active calls before returning. The
+            # production runner cancels by terminating this entire process,
+            # including its provider threads and renderer descendants.
             page_pool.shutdown(wait=True, cancel_futures=True)
             table_pool.shutdown(wait=True, cancel_futures=True)
             ocr_pool.shutdown(wait=True, cancel_futures=True)
-            review_pool.shutdown(wait=True, cancel_futures=True)
             detection_pool.shutdown(wait=True, cancel_futures=True)
+            lynx_pool.shutdown(wait=True, cancel_futures=True)
+            close = getattr(lynx_provider, "close", None)
+            if callable(close):
+                close()
 
         _report_step(on_step, "finalizing", "running")
         family = families[0] if families else ""
@@ -627,20 +777,13 @@ class Agent3ElementRecognizer:
                 )
             )
         project_type = "IBEX" if family == "CBX" else "LYNX" if family == "LBD" else ""
-        merged_invs: dict[str, InvDraft] = {}
-        for page_result, inv in zip(page_results, invs):
-            # Keep unresolved pages as separate unnamed INV branches. Named
-            # pages for the same INV are intentionally merged in page order.
-            merge_key = _inv_key(inv.name) or f"__page_{page_result.page_number}"
-            existing = merged_invs.get(merge_key)
-            if existing is None:
-                merged_invs[merge_key] = inv
-            else:
-                merged_invs[merge_key] = replace(
-                    existing,
-                    nodes=(*existing.nodes, *inv.nodes),
-                    issues=(*existing.issues, *inv.issues),
-                )
+        if request.project_type in {"IBEX", "Harness or IBEX"}:
+            project_type = "IBEX"
+        elif request.project_type in {"LYNX", "LYNX Plus Cluster"}:
+            project_type = "LYNX"
+        # One drawing page owns one INV branch. A repeated recognized name
+        # must remain reviewable on both pages instead of moving their Nodes
+        # into a single branch.
         result = ElementRecognitionResult(
             reviewed_tree=ReviewedTree(
                 project_name=request.project_name,
@@ -651,34 +794,52 @@ class Agent3ElementRecognizer:
                             sorted(inv.nodes, key=lambda node: natural_text_key(node.name))
                         ),
                     )
-                    for inv in merged_invs.values()
+                    for inv in invs
                 ),
                 project_type=project_type,
                 length_identifiers=identifiers,
+                page_scales=tuple(scales[number] for number in sorted(scales)),
             ),
             pages=tuple(page_results),
             issues=tuple(all_issues),
             equipment_family=family,
             inv_name_matches=match_inv_names(
                 request.expected_inv_names,
-                (inv.name for inv in merged_invs.values()),
+                (inv.name for inv in invs),
             ),
-            raw={"debug_pages": debug_pages},
+            raw={"debug_pages": debug_pages, "file_name": source_file_name(request)},
         )
         if not result.has_output:
+            detail = "Agent3 could not produce a Node draft from any page."
+            matchline_pages = [page.page_number for page in result.pages if any(
+                issue.code == IssueCode.MATCHLINE_DETECTED.value for issue in page.issues
+            )]
+            if matchline_pages:
+                page_list = ", ".join(map(str, matchline_pages))
+                detail += f" Matchlines detected on pages {page_list}. Count those pages manually."
             _report_step(
                 on_step,
                 "finalizing",
                 "failed",
-                detail="No Node draft was produced.",
+                detail=detail,
             )
-            raise Agent3Error("Agent3 could not produce a Node draft from any page.")
+            raise Agent3Error(detail)
+        result = annotate_duplicate_inv_names(result)
         result = annotate_tracker_length_outliers(
             result,
             request.tracker_definitions,
         )
+        result = with_issues(result, current_box_issues(result, result.all_issues))
+        result = annotate_node_row_pitch_outliers(result)
+        from .polarity_review import annotate_row_polarity
+
+        result = annotate_row_polarity(result)
+        if result.reviewed_tree.project_type == "LYNX":
+            from .lynx_service import refresh_lynx_issues
+            result = refresh_lynx_issues(result, request.tracker_definitions)
         _report_step(on_step, "finalizing", "completed")
-        return result
+        return replace(result, raw={**result.raw, "execution_timeline": timeline.snapshot(),
+                                    "workflow_timeline": request.workflow_timeline})
 
     def _recognize_page(
         self,
@@ -694,67 +855,88 @@ class Agent3ElementRecognizer:
         table_future: Future,
         on_step: Agent3StepCallback | None,
         detection_pool: ThreadPoolExecutor,
-        review_pool: ThreadPoolExecutor,
+        *,
+        lynx_mode: bool = False,
+        tracker_boxes: Future | None = None,
     ) -> Generator[tuple[Future, ...], None, tuple[ElementPageResult, InvDraft, str, dict[str, object]]]:
+        _geometry_config = GeometryConfig.from_env()
         checkpoint()
         started = perf_counter()
         page_issues: list[RecognitionIssue] = []
         _report_step(on_step, "preparing", "running", page.page_number)
-        # Decode the high-resolution page exactly once. Table OCR and Node
-        # crops reuse this unenhanced bitmap. Tracker/Box YOLO downscales
-        # first, then optionally line-enhances the detection copy.
+        # Box detection and Node crops use the existing page bitmap.
+        # Tracker detection renders its own bitmap inside the detection worker.
         with Image.open(BytesIO(page.png_bytes)) as loaded:
             decoded = prepare_agent3_page_image(loaded)
             width, height = decoded.size
-        detect_image, scale_x, scale_y = _downscale_for_detection(
-            decoded,
-            self._detect_max_side,
-        )
-        if self._line_enhance:
-            from .line_enhance import enhance_line_image
-
-            enhanced = enhance_line_image(detect_image)
-            if enhanced is not detect_image:
-                if detect_image is not decoded:
-                    detect_image.close()
-                detect_image = enhanced
-            logger.info(
-                "agent3.detect_prepare page=%d line_enhance=true after_scale=%dx%d",
-                page.page_number,
-                detect_image.width,
-                detect_image.height,
-            )
+        cached = page.preprocessed
+        if (lynx_mode or "box" in cached) and (page.pdf_path or "tracker" in cached):
+            detect_image = decoded
+            scale_x, scale_y = cached.get("scale_x", 1.0), cached.get("scale_y", 1.0)
+        else:
+            detect_image, scale_x, scale_y = _downscale_for_detection(decoded, self._detect_max_side)
         _report_step(on_step, "preparing", "completed", page.page_number)
 
         # The table lookup was already queued for every page before the loop;
         # its network round trip overlaps the local YOLO inference.
 
         try:
-            def detect(model_type, step):
+            def detect(step, run):
                 _report_step(on_step, step, "running", page.page_number)
                 try:
-                    result = self._yolo.detect(detect_image, model_type=model_type)
+                    result = run()
                 except Exception as exc:
                     _report_step(on_step, step, "failed", page.page_number, str(exc))
                     raise
                 _report_step(on_step, step, "completed", page.page_number)
                 return result
 
-            # Independent models share the immutable downscaled input. The router
-            # still enforces its CPU/session budget across all inference calls.
-            tracker_future = detection_pool.submit(detect, TRACKER_MODEL_TYPE, "tracker_detection")
-            box_future = detection_pool.submit(detect, BOX_MODEL_TYPE, "box_detection")
+            def detect_tracker():
+                if "tracker" in cached:
+                    source_size = cached.get("tracker_size") or (
+                        round(width / cached["scale_x"]), round(height / cached["scale_y"]),
+                    )
+                    return cached["tracker"], source_size
+                return _detect_page_trackers(
+                    self._yolo, page.pdf_path, page.page_number, detect_image,
+                    render_max_side=self._tracker_render_max_side,
+                )
+
+            def detect_box():
+                if "box" in cached:
+                    return cached["box"]
+                return self._yolo.detect(detect_image, model_type=BOX_MODEL_TYPE)
+
+            tracker_future = detection_pool.submit(detect, "tracker_detection", detect_tracker)
+            if lynx_mode:
+                box_future = Future()
+                box_future.set_result(SimpleNamespace(detections=()))
+                _report_step(on_step,"box_detection","completed",page.page_number)
+            else:
+                box_future = detection_pool.submit(detect, "box_detection", detect_box)
+            matchline_future = (
+                detection_pool.submit(self._yolo.detect, detect_image, model_type=MATCHLINE_MODEL_TYPE)
+                if self._detect_matchlines else None
+            )
             tracker_detections = []
             box_detections = []
+            matchlines = []
             tracker_detection_error = None
             box_detection_error = None
+            tracker_width, tracker_height = detect_image.size
+            tracker_scale_x, tracker_scale_y = scale_x, scale_y
             try:
+                tracker_result, (tracker_width, tracker_height) = tracker_future.result()
+                tracker_scale_x, tracker_scale_y = width / tracker_width, height / tracker_height
                 tracker_detections = _rescale_detection_boxes(
-                    tracker_future.result().detections, scale_x, scale_y,
+                    tracker_result.detections, tracker_scale_x, tracker_scale_y,
                 )
             except Exception as exc:
                 tracker_detection_error = str(exc)
                 page_issues.append(_page_issue(page, IssueCode.TRACKER_DETECTION_FAILED, str(exc)))
+            if tracker_boxes is not None and not tracker_boxes.cancelled():
+                from .cab_rendering import array_boxes
+                tracker_boxes.set_result(array_boxes((item.label, item.box) for item in tracker_detections))
             try:
                 box_detections = _rescale_detection_boxes(
                     box_future.result().detections, scale_x, scale_y,
@@ -762,6 +944,26 @@ class Agent3ElementRecognizer:
             except Exception as exc:
                 box_detection_error = str(exc)
                 page_issues.append(_page_issue(page, IssueCode.BOX_DETECTION_FAILED, str(exc)))
+            if matchline_future is not None:
+                try:
+                    # This model always receives the current page image, even
+                    # when Tracker/Box results came from a preprocessed image.
+                    matchlines = _rescale_detection_boxes(
+                        matchline_future.result().detections,
+                        width / detect_image.width, height / detect_image.height,
+                    )
+                except Exception as exc:
+                    page_issues.append(create_issue(
+                        IssueCode.MATCHLINE_DETECTION_FAILED, page_number=page.page_number, detail=str(exc),
+                    ))
+                else:
+                    if matchlines:
+                        strongest = max(matchlines, key=lambda item: item.confidence)
+                        page_issues.append(create_issue(
+                            IssueCode.MATCHLINE_DETECTED, page_number=page.page_number,
+                            page=page.page_number, bbox=strongest.box, count=len(matchlines),
+                            confidence=strongest.confidence,
+                        ))
             checkpoint(True)
             checkpoint(True)
 
@@ -791,7 +993,7 @@ class Agent3ElementRecognizer:
                         node_id=entity_id,
                         peers=', '.join(peer_ids),
                         max_iou=max_iou,
-                        threshold=OVERLAP_ISSUE_IOU_THRESHOLD,
+                        threshold=_geometry_config.agent3_overlap_issue_iou,
                     )
                 )
             parent_boxes = list(zip(node_ids, (item.box for item in nodes_raw)))
@@ -848,7 +1050,7 @@ class Agent3ElementRecognizer:
                         max_iou=max_iou,
                         target='Node' if is_node else 'unassigned Tracker',
                         target_id=entity_id,
-                        threshold=OVERLAP_ISSUE_IOU_THRESHOLD,
+                        threshold=_geometry_config.agent3_overlap_issue_iou,
                     )
                 )
             box_elements: list[ElementDetection] = []
@@ -876,15 +1078,22 @@ class Agent3ElementRecognizer:
 
             # Only compressed crops survive a provider wait. Local page workers
             # can now prepare later pages without accumulating full RGB drawings.
-            node_crops = [
-                detection_pool.submit(self._node_names.encode_crop, decoded, item.box)
-                for item in nodes_raw
-            ]
+            if "node_crops" in cached:
+                node_crops = []
+                for image in cached["node_crops"]:
+                    ready = Future()
+                    ready.set_result(image)
+                    node_crops.append(ready)
+            else:
+                node_crops = [
+                    detection_pool.submit(self._node_names.encode_crop, decoded, item.box)
+                    for item in nodes_raw
+                ]
             # PNG compression remains parallel, but never occupies HTTP slots.
             # Drain all encoders before releasing the shared drawing; individual
             # crop failures are consumed by the normal per-Node OCR fallback.
             wait(node_crops)
-            detect_width, detect_height = detect_image.size
+            detect_width, detect_height = cached.get("detect_size", detect_image.size)
         finally:
             if detect_image is not decoded:
                 detect_image.close()
@@ -915,7 +1124,7 @@ class Agent3ElementRecognizer:
         # counts stay out: they are unrelated to the label and used to be
         # echoed back as a plausible-looking wrong name.
         table_rows = tuple(
-            NodeStringTableRow(item.node, item.string_number)
+            NodeStringTableRow(item.node, item.string_number, item.cable_type)
             for item in (table.string_info if table is not None else ())
         )
         _report_step(on_step, "qwen_node_names", "running", page.page_number)
@@ -929,13 +1138,32 @@ class Agent3ElementRecognizer:
                         page.page_number,
                         index,
                         table_rows,
+                        on_step,
                     ),
                 )
             ]
             for index, item in enumerate(nodes_raw, start=1)
         ]
 
-        yield tuple(future for readings in node_ocr_futures for _angle, future in readings)
+        pending_ocr = tuple(future for readings in node_ocr_futures for _angle, future in readings)
+        page_number = page.page_number
+        # The page still needs to match the OCR readings against the table.
+        node_work = len(pending_ocr) + 1
+        node_progress_lock = Lock()
+        nodes_finished = 0
+
+        def report_node_finished(future: Future) -> None:
+            nonlocal nodes_finished
+            if future.cancelled():
+                return
+            with node_progress_lock:
+                nodes_finished += 1
+                _report_step(on_step, "qwen_node_names", "progress", page_number,
+                             fraction=nodes_finished / node_work)
+
+        for future in pending_ocr:
+            future.add_done_callback(report_node_finished)
+        yield pending_ocr
         checkpoint()
         node_crops.clear()
         table_by_name = {
@@ -969,9 +1197,9 @@ class Agent3ElementRecognizer:
             fallback_name = "" if matched else _extract_equipment_name(raw_text)
             # The reader may answer "No Match" for a crop that shows no listed
             # equipment name; that answer arrives as an empty reading. Keep the
-            # numbered placeholder so the review pass and the manual editor can
-            # still identify and resolve the Node, and say why the name is a
-            # placeholder. A hard OCR failure is already reported above.
+            # numbered placeholder so the manual editor can still identify and
+            # resolve the Node, and say why the name is a placeholder. A hard
+            # OCR failure is already reported above.
             no_match = error is None and not matched and not fallback_name
             name = matched or fallback_name or f"Node{index}"
             if no_match:
@@ -999,125 +1227,12 @@ class Agent3ElementRecognizer:
                     },
                     "matched_table_name": matched or None,
                     "no_match": no_match,
-                    "preliminary_node_name": name,
                     "final_node_name": name,
                     "error": error,
                 }
             )
         checkpoint(True)
         _report_step(on_step, "qwen_node_names", "completed", page.page_number)
-
-        # Claude now performs the page-level consistency pass requested by
-        # the workflow contract. The original full page is the visual input;
-        # table rows and the stable number/name/bbox relation are JSON inside
-        # the prompt. A malformed or failed response never discards usable
-        # Qwen results: it is recorded as a review issue and falls back.
-        node_review_debug: dict[str, object] = {
-            "status": "skipped",
-            "enabled": self._node_review_enabled,
-            "reason": (
-                "No Claude Node-name reviewer is configured."
-                if self._node_review_enabled
-                else "Node-name review is disabled (AGENT3_NODE_REVIEW_ENABLED=false)."
-            ),
-        }
-        reviewed_inv_name: str | None = None
-        reviewer = self._node_name_reviewer
-        if reviewer is not None and nodes_raw:
-            _report_step(
-                on_step,
-                "claude_node_review",
-                "running",
-                page.page_number,
-            )
-            try:
-                review_future = review_pool.submit(
-                    reviewer.review,
-                    page.png_bytes,
-                    table_rows,
-                    tuple(
-                        NodeNameReviewCandidate(
-                            number=index,
-                            recognized_name=node_names[index - 1][0],
-                            bbox=item.box,
-                            raw_ocr_text=node_names[index - 1][1],
-                        )
-                        for index, item in enumerate(nodes_raw, start=1)
-                    ),
-                    expected_inv_names,
-                )
-                yield (review_future,)
-                checkpoint()
-                review = review_future.result()
-            except Agent3Cancelled:
-                raise
-            except Exception as exc:  # noqa: BLE001 - page-level fallback
-                message = str(exc)
-                raw_llm = (
-                    exc.raw_llm
-                    if isinstance(exc, NodeNameReviewError)
-                    else None
-                )
-                page_issues.append(
-                    create_issue(
-                        IssueCode.NODE_NAME_REVIEW_FAILED,
-                        page_number=page.page_number,
-                        detail=message,
-                    )
-                )
-                node_review_debug = {
-                    "status": "failed",
-                    "error": message,
-                    "raw_llm": raw_llm,
-                }
-                _report_step(
-                    on_step,
-                    "claude_node_review",
-                    "failed",
-                    page.page_number,
-                    message,
-                )
-            else:
-                node_names = [
-                    (
-                        review.corrections_by_number.get(index, old_name),
-                        raw_text,
-                    )
-                    for index, (old_name, raw_text) in enumerate(
-                        node_names,
-                        start=1,
-                    )
-                ]
-                reviewed_inv_name = getattr(review, "inv_name", None)
-                for debug, (name, _raw_text) in zip(
-                    node_ocr_debug,
-                    node_names,
-                ):
-                    debug["final_node_name"] = name
-                node_review_debug = {
-                    "status": "completed",
-                    "all_correct": bool(
-                        getattr(review, "all_correct", False)
-                    ),
-                    "inv_name": reviewed_inv_name,
-                    "inv_name_source": (
-                        "claude" if reviewed_inv_name else "legacy_fallback"
-                    ),
-                    "prompt": review.prompt,
-                    "corrected_node_names": [
-                        {"number": number, "name": name}
-                        for number, name in sorted(
-                            review.corrections_by_number.items()
-                        )
-                    ],
-                    "raw_output": review.raw_output,
-                }
-                _report_step(
-                    on_step,
-                    "claude_node_review",
-                    "completed",
-                    page.page_number,
-                )
 
         page_issues.extend(node_name_issues(
             page.page_number,
@@ -1131,19 +1246,14 @@ class Agent3ElementRecognizer:
         ))
 
         _report_step(on_step, "geometry", "running", page.page_number)
-        if reviewed_inv_name:
-            inv_name = reviewed_inv_name
-            inv_candidates = (reviewed_inv_name,)
-            inv_issue = None
-        else:
-            inv_name, inv_candidates, inv_issue = _infer_page_inv_name(
-                tuple(
-                    name if _extract_inv_prefix(name) else raw_text
-                    for name, raw_text in node_names
-                ),
-                expected_inv_names,
-                page.page_number,
-            )
+        inv_name, inv_candidates, inv_issue = _infer_page_inv_name(
+            tuple(
+                name if _extract_inv_prefix(name) else raw_text
+                for name, raw_text in node_names
+            ),
+            expected_inv_names,
+            page.page_number,
+        )
         if inv_issue is not None:
             page_issues.append(inv_issue)
         agent2_match = best_agent2_inv_match(inv_name, expected_inv_names)
@@ -1192,6 +1302,7 @@ class Agent3ElementRecognizer:
                 ocr_angle=angle,
                 ocr_confidence=confidence,
                 has_ocr_string_count=has_ocr_string_count,
+                lynx_mode=lynx_mode,
             )
             nodes.append(node)
             page_issues.extend(node_issues)
@@ -1199,7 +1310,8 @@ class Agent3ElementRecognizer:
 
         family = _equipment_family(table, tuple(item.name for item in nodes))
         inv_issue_codes = tuple(
-            issue.code for issue in page_issues if issue.severity == RecognitionIssueSeverity.ERROR
+            issue.code for issue in page_issues
+            if issue.level != RecognitionIssueLevel.DERIVED_IMPACT
         )
         inv = InvDraft(
             name=inv_name,
@@ -1220,11 +1332,6 @@ class Agent3ElementRecognizer:
                         if agent2_match is not None
                         else None
                     ),
-                    "inv_name_source": (
-                        "claude_node_review"
-                        if reviewed_inv_name
-                        else "node_name_format_fallback"
-                    ),
                 },
             ),
             state=RecognitionState.NEEDS_REVIEW,
@@ -1238,6 +1345,10 @@ class Agent3ElementRecognizer:
             ),
             inherits_offset_snap_step=(inv_settings is None),
         )
+        for index, item in enumerate(sorted(matchlines, key=_detection_order), start=1):
+            entity_id = f"p{page.page_number}:matchline:{index}"
+            detections.append(_element_detection(entity_id, "Matchline", page.page_number, item))
+
         issue_codes_by_entity: dict[str, list[str]] = {}
         for issue in page_issues:
             if issue.entity_id:
@@ -1297,6 +1408,7 @@ class Agent3ElementRecognizer:
             {
                 "page_number": page.page_number,
                 "input": input_image_debug_dict(page.page_number, page.png_bytes),
+                "preparation_timings": cached.get("timings", []),
                 "table_recognition": table_result_debug_dict(
                     table,
                     table_error,
@@ -1306,13 +1418,13 @@ class Agent3ElementRecognizer:
                 "yolo_tracker_detection": {
                     "model_type": TRACKER_MODEL_TYPE,
                     "input_size": {
-                        "width": detect_width,
-                        "height": detect_height,
+                        "width": tracker_width,
+                        "height": tracker_height,
                     },
                     "coordinates": "original_page_pixels",
                     "scale_to_original_page": {
-                        "x": scale_x,
-                        "y": scale_y,
+                        "x": tracker_scale_x,
+                        "y": tracker_scale_y,
                     },
                     "detections": [
                         detection_result_debug_dict(item)
@@ -1338,7 +1450,6 @@ class Agent3ElementRecognizer:
                     "error": box_detection_error,
                 },
                 "ocr_node_names": node_ocr_debug,
-                "claude_node_name_review": node_review_debug,
             },
         )
 
@@ -1347,9 +1458,28 @@ class Agent3ElementRecognizer:
         page: ArrayLayoutPageInput,
         on_step: Agent3StepCallback | None = None,
     ) -> BlockDiagramTableResult:
+        from ...ai.llm.deadline import provider_status
+        worker = f"table_recognition:{page.page_number}"
+        def status(detail):
+            if on_step is not None:
+                on_step(Agent3ProgressUpdate("table_recognition", "progress", page.page_number, detail, worker))
+        # 表格识别允许 180 秒：整页表格解析走视觉模型，密集排布的大表常在 60 秒
+        # 预算内被截断，返回的行数不完整。
+        with provider_status(status):
+            return self._recognize_table_impl(page, on_step)
+
+    def _recognize_table_impl(self, page, on_step):
         _report_step(on_step, "table_recognition", "running", page.page_number)
         try:
-            result = self._table_recognizer.recognize(page.png_bytes)
+            location = page.preprocessed.get("table_location")
+            if location is not None and isinstance(self._table_recognizer, BlockDiagramTableRecognizer):
+                result = self._table_recognizer.extract_table_from_location(
+                    None, page.png_bytes, location, strategy=self._table_recognizer.config.strategy,
+                )
+            else:
+                result = self._table_recognizer.recognize(page.png_bytes)
+            if result is None or not result.string_info:
+                raise BlockDiagramTableError("No string table rows were recognized.")
         except Exception as exc:
             _report_step(
                 on_step,
@@ -1368,8 +1498,28 @@ class Agent3ElementRecognizer:
         page_number: int,
         index: int,
         table_rows: tuple[NodeStringTableRow, ...],
+        on_step: Agent3StepCallback | None = None,
     ) -> tuple[str, float | None]:
-        return self._node_names.read_image(crop.result(), page_number, index, table_rows)
+        from ...ai.llm.deadline import provider_status
+        worker = f"node-ocr:{page_number}:{index}"
+        def emit(state, detail=""):
+            if on_step is not None:
+                on_step(Agent3ProgressUpdate("node_ocr", state, page_number,
+                    f"Node {index}: {detail}", worker, task_id=worker))
+        def status(detail):
+            emit("progress", detail)
+            if on_step is not None:
+                on_step(Agent3ProgressUpdate("qwen_node_names", "progress", page_number,
+                                            f"Node {index}: {detail}"))
+        emit("running")
+        try:
+            with provider_status(status):
+                result = self._node_names.read_image(crop.result(), page_number, index, table_rows)
+        except BaseException:
+            emit("failed")
+            raise
+        emit("completed")
+        return result
 
     def _recognize_node_crop(
         self,
@@ -1392,6 +1542,20 @@ class Agent3ElementRecognizer:
             index,
             table_rows,
         )
+
+
+def _detect_page_trackers(
+    yolo: YoloClient, pdf_path: str, page_number: int, image: Image.Image, *, render_max_side: int,
+):
+    """Run Tracker/Node detection and return its source dimensions for box mapping."""
+    if not pdf_path:
+        # In-memory callers can still provide only a page bitmap.
+        return yolo.detect(image, model_type=TRACKER_MODEL_TYPE), image.size
+    with render_high_resolution_page_image(
+        pdf_path, page_number - 1, width=render_max_side, height=render_max_side,
+    ) as tracker_image:
+        result = yolo.detect(tracker_image, model_type=TRACKER_MODEL_TYPE, opencv_letterbox=True)
+        return result, tracker_image.size
 
 
 def _downscale_for_detection(
@@ -1464,8 +1628,17 @@ def _build_node(
     ocr_angle: int = 0,
     ocr_confidence: float | None = None,
     has_ocr_string_count: bool = True,
+    matchline_layout: dict | None = None,
+    lynx_mode: bool = False,
 ) -> tuple[NodeDraft, list[RecognitionIssue]]:
     issues: list[RecognitionIssue] = []
+    projection = None
+    source_detections = trackers + boxes
+    source_by_id: dict[str, ElementDetection] = {}
+    if matchline_layout:
+        source_by_id = {d.entity_id: d for d in source_detections}
+        projection = project_geometry(trackers, boxes, matchline_layout)
+        trackers, boxes = list(projection.trackers), list(projection.boxes)
     tracker_boxes = [item.bbox for item in trackers]
     classification = classify_trackers(tracker_boxes, ocr_count, definitions)
     assigned = classification.definition_indexes if classification is not None else ()
@@ -1490,7 +1663,7 @@ def _build_node(
                 name=name,
             )
         )
-    if not boxes:
+    if not boxes and not lynx_mode:
         issues.append(
             create_issue(
                 IssueCode.NODE_HAS_NO_BOX,
@@ -1500,7 +1673,7 @@ def _build_node(
                 name=name,
             )
         )
-    if len(boxes) > 1:
+    if len(boxes) > 1 and not lynx_mode:
         issues.append(
             create_issue(
                 IssueCode.NODE_HAS_MULTIPLE_BOXES,
@@ -1511,7 +1684,13 @@ def _build_node(
             )
         )
     primary_box = (
-        min(boxes, key=lambda item: _box_distance(item.bbox, node_detection.box))
+        min(
+            boxes,
+            key=lambda item: _box_distance(
+                item.bbox,
+                _union_box(tracker_boxes) if matchline_layout else node_detection.box,
+            ),
+        )
         if boxes
         else None
     )
@@ -1525,7 +1704,7 @@ def _build_node(
     rows: list[RowDraft] = []
     first_row_center = row_groups[0].v_center if row_groups else 0.0
     for group in row_groups:
-        entries = _build_row_entries(
+        entries = () if lynx_mode else _build_ibex_row_entries(
             group.tracker_indexes,
             trackers,
             assigned,
@@ -1538,6 +1717,20 @@ def _build_node(
             snap_step,
         )
         row_box = _union_box([trackers[item].bbox for item in group.tracker_indexes])
+        source_raw = {}
+        row_source_page = page.page_number
+        if matchline_layout and projection is not None:
+            source_ids = [source_id for item in group.tracker_indexes
+                          for source_id in projection.source_ids[trackers[item].entity_id]]
+            source_raw = {"matchline_source_ids": source_ids,
+                          "logical_bbox": list(row_box.to_tuple())}
+            source_pages = {source_by_id[key].page_number for key in source_ids}
+            source_raw["source_entities"] = [{"entity_id":key,"page_number":source_by_id[key].page_number,
+                "bbox":list(source_by_id[key].bbox.to_tuple())} for key in source_ids]
+            if len(source_pages) == 1:
+                row_source_page = next(iter(source_pages))
+            source_boxes = [source_by_id[key].bbox for key in source_ids if source_by_id[key].page_number == row_source_page]
+            row_box = _union_box(source_boxes) if source_boxes else None
         row_position = 1.0 + max(
             0.0,
             round((group.v_center - first_row_center) / max(pitch, 1e-6)),
@@ -1549,13 +1742,15 @@ def _build_node(
                 rackings=tuple(item.rackings for item in entries),
                 racking_entries=entries,
                 direction=u_axis,
-                source=SourceReference(page_number=page.page_number, bbox=row_box, source="agent3:row-grouping"),
+                source=SourceReference(page_number=row_source_page, bbox=row_box,
+                                       source="agent3:matchline-row-grouping" if matchline_layout else "agent3:row-grouping",
+                                       raw=source_raw),
                 state=RecognitionState.NEEDS_REVIEW,
                 recognition_id=f"{node_id}:row:{group.index}",
             )
         )
-    box_position = 0.0
-    if primary_box is not None and row_groups:
+    special_row = 0.0
+    if not lynx_mode and primary_box is not None and row_groups:
         v_axis = "y" if u_axis == "x" else "x"
         if len(row_groups) == 1:
             # A single Row provides no measurable row pitch. ``group_rows``
@@ -1564,33 +1759,19 @@ def _build_node(
             # half-row Box position. The only defensible automatic coordinate
             # is the sole known Row itself; flag visibly offset Boxes for
             # review instead of inventing a scale from pixels.
-            box_position = 1.0
+            special_row = 1.0
             group_boxes = [
                 tracker_boxes[index]
                 for index in row_groups[0].tracker_indexes
             ]
-            if v_axis == "x":
-                row_v1 = min(box.x1 for box in group_boxes)
-                row_v2 = max(box.x2 for box in group_boxes)
-            else:
-                row_v1 = min(box.y1 for box in group_boxes)
-                row_v2 = max(box.y2 for box in group_boxes)
-            alignment_tolerance = max(
-                1.0,
-                median(short_side(box) for box in group_boxes) * 0.5,
-            )
-            box_v = axis_center(primary_box.bbox, v_axis)
-            if not (
-                row_v1 - alignment_tolerance
-                <= box_v
-                <= row_v2 + alignment_tolerance
-            ):
+            low, high = row_alignment_bounds(group_boxes, v_axis)
+            if not low <= axis_center(primary_box.bbox, v_axis) <= high:
                 issues.append(
                     create_issue(
                         IssueCode.SINGLE_ROW_BOX_POSITION_AMBIGUOUS,
                         page_number=page.page_number,
                         entity_id=node_id,
-                        bbox=primary_box.bbox,
+                        bbox=source_by_id.get(primary_box.entity_id, primary_box).bbox,
                         name=name,
                     )
                 )
@@ -1598,7 +1779,7 @@ def _build_node(
             raw_position = 1.0 + (
                 axis_center(primary_box.bbox, v_axis) - row_groups[0].v_center
             ) / max(pitch, 1e-6)
-            box_position = snap_positive(max(0.0, raw_position), 0.5)
+            special_row = snap_positive(max(0.0, raw_position), 0.5)
     counts = Counter(assigned)
     quantities = tuple(
         TrackerQuantity(definition.code, counts[index])
@@ -1612,7 +1793,7 @@ def _build_node(
                 page_number=page.page_number,
                 bbox=node_detection.box,
                 confidence=node_detection.confidence,
-                model_version="node_tracker_yolov8n.onnx",
+                model_version=TRACKER_MODEL_FILENAME,
                 recognition_version="agent3-geometry-v1",
                 source=node_detection.source,
                 raw=_node_ocr_raw(raw_text, ocr_angle, ocr_confidence),
@@ -1621,7 +1802,7 @@ def _build_node(
             issues=tuple(issue.code for issue in issues),
         )
     ]
-    for item in trackers + boxes:
+    for item in source_detections:
         annotations.append(
             DetectionAnnotation(
                 label=item.kind,
@@ -1629,7 +1810,9 @@ def _build_node(
                     page_number=page.page_number,
                     bbox=item.bbox,
                     confidence=item.confidence,
-                    model_version=("box_yolov8n.onnx" if item.kind == "Box" else "node_tracker_yolov8n.onnx"),
+                    model_version=(
+                        BOX_MODEL_FILENAME if item.kind == "Box" else TRACKER_MODEL_FILENAME
+                    ),
                     recognition_version="agent3-geometry-v1",
                     source=item.source,
                 ),
@@ -1637,9 +1820,11 @@ def _build_node(
                 issues=item.issues,
             )
         )
+    box_position = float(special_row) if isinstance(special_row, (int, float)) else 0.0
     node = NodeDraft(
             name=name,
             box_position=box_position,
+            special_row=special_row,
             rows=tuple(rows),
             annotations=tuple(annotations),
             source=annotations[0].source,
@@ -1660,10 +1845,10 @@ def _build_node(
         node,
         tracker_definitions=definitions,
     )
-    return replace(node, tracker_counts=row_tracker_counts), issues
+    return replace(node, tracker_counts=quantities if lynx_mode else row_tracker_counts), issues
 
 
-def _build_row_entries(
+def _build_ibex_row_entries(
     tracker_indexes: tuple[int, ...],
     trackers: list[ElementDetection],
     assigned: tuple[int, ...],
@@ -1784,20 +1969,6 @@ def _identifier_name(index: int) -> str:
         value, remainder = divmod(value - 1, 26)
         suffix = chr(ord("a") + remainder) + suffix
     return f"str_{suffix}"
-
-
-def _inv_key(value: str) -> str:
-    """INV identity shared by Agent2 and Agent3 spellings.
-
-    Spacing, separators and letter case differ freely between the two
-    sources, and a page may print the INV token that another source omits
-    (``INV1201`` for the listed ``1201``). Only the characters identify the
-    INV, so pages that spell one INV differently still merge into one
-    branch and reach the same Agent2 settings entry.
-    """
-
-    key = re.sub(r"[^A-Z0-9]", "", value.upper())
-    return key[3:] if key.startswith("INV") and len(key) > 3 else key
 
 
 def _expected_inv_spellings(
@@ -1929,37 +2100,210 @@ def _infer_page_inv_name(
         )
 
     inferred = next(item for item in candidates if _inv_key(item) == winners[0])
-    matched = best_agent2_inv_match(inferred, expected_inv_names)
-    if matched is not None:
-        # Keep Agent3's own recognition for display.  The Agent2 spelling is
-        # retained separately by the background match on the result.
-        return inferred, candidates, None
+    return inferred, candidates, _unmatched_page_inv_issue(inferred, expected_inv_names, page_number)
 
+
+def _unmatched_page_inv_issue(
+    name: str, expected_inv_names: tuple[str, ...], page_number: int,
+) -> RecognitionIssue | None:
+    if best_agent2_inv_match(name, expected_inv_names) is not None:
+        return None
     expected_text = ", ".join(expected_inv_names) or "<empty>"
-    return (
-        inferred,
-        candidates,
-        create_issue(
-            IssueCode.INV_NAME_NOT_IN_AGENT2,
-            page_number=page_number,
-            entity_id=entity_id,
-            inferred=inferred,
-            expected_text=expected_text,
-        ),
+    return create_issue(
+        IssueCode.INV_NAME_NOT_IN_AGENT2,
+        page_number=page_number,
+        entity_id=f"p{page_number}:inv",
+        inferred=name,
+        expected_text=expected_text,
     )
+
+
+def redetermine_page_inv_names(
+    result: ElementRecognitionResult,
+    expected_names: tuple[str, ...],
+) -> ElementRecognitionResult:
+    """Re-run page ownership inference using the saved Node label readings."""
+    labels_by_page: dict[int, list[str]] = defaultdict(list)
+    branches_by_page: dict[int, list[InvDraft]] = defaultdict(list)
+    for inv in result.reviewed_tree.invs:
+        page_number = inv.page or inv.source.page_number
+        if page_number is not None:
+            branches_by_page[page_number].append(inv)
+        for node in inv.nodes:
+            source_page = node.source.page_number or page_number
+            raw_text = node.source.raw.get("ocr_text", "")
+            label = node.name if _extract_inv_prefix(node.name) else str(raw_text or "")
+            if source_page is not None and label:
+                labels_by_page[source_page].append(label)
+
+    name_issue_codes = {
+        IssueCode.INV_NAME_AMBIGUOUS.value,
+        IssueCode.INV_NAME_NOT_RECOGNIZED.value,
+        IssueCode.INV_NAME_NOT_IN_AGENT2.value,
+    }
+    page_entities = {f"p{page.page_number}:inv" for page in result.pages}
+    issues = [
+        item for item in result.all_issues
+        if item.entity_id not in page_entities or item.code not in name_issue_codes
+    ]
+    renamed = {}
+    pages = []
+    for page in result.pages:
+        labels = labels_by_page.get(page.page_number)
+        if not labels and page.inv_name:
+            # An archived page name is already an INV, rather than a Node label.
+            name, candidates = page.inv_name, ()
+            issue = _unmatched_page_inv_issue(name, expected_names, page.page_number)
+        else:
+            name, candidates, issue = _infer_page_inv_name(
+                tuple(labels or ()), expected_names, page.page_number,
+            )
+        branches = branches_by_page.get(page.page_number, ())
+        if len(branches) == 1 and branches[0].name and branches[0].name != page.inv_name:
+            issue = _unmatched_page_inv_issue(branches[0].name, expected_names, page.page_number)
+        if issue is not None:
+            issues.append(issue)
+        renamed[page.page_number] = (page.inv_name, name, candidates)
+        pages.append(replace(page, inv_name=name))
+
+    invs = []
+    for inv in result.reviewed_tree.invs:
+        inference = renamed.get(inv.page or inv.source.page_number)
+        if inference is not None:
+            old_name, inferred_name, candidates = inference
+            name = inferred_name if inv.name == old_name else inv.name
+            match = best_agent2_inv_match(name, expected_names)
+            source = replace(inv.source, raw={
+                **inv.source.raw,
+                "inv_candidates": list(candidates),
+                "matched_agent2_inv_name": match.agent2_name if match else None,
+                "inv_name_similarity": match.similarity if match else None,
+            })
+            inv = replace(inv, name=name, source=source)
+        invs.append(inv)
+    updated = replace(result, pages=tuple(pages), reviewed_tree=replace(result.reviewed_tree, invs=tuple(invs)))
+    return annotate_duplicate_inv_names(with_issues(updated, issues))
+
+
+def recalculate_agent2_geometry(
+    result: ElementRecognitionResult,
+    definitions: tuple[TrackerDefinition, ...],
+    direction: PanelOrientation,
+    *,
+    rebuild_trackers: bool,
+) -> ElementRecognitionResult:
+    """Apply the confirmed Agent2 inputs using retained detections and geometry."""
+    tree = result.reviewed_tree
+    lynx = tree.project_type == "LYNX"
+    identifiers, definition_identifiers = _length_identifiers(definitions)
+    pages = {page.page_number: page for page in result.pages}
+    detections = {d.entity_id: d for page in result.pages for d in page.detections if d.kind == "Node"}
+    children: dict[str, list[ElementDetection]] = defaultdict(list)
+    for page in result.pages:
+        for detection in page.detections:
+            if detection.parent_id and detection.kind in {"Tracker", "Box"}:
+                children[detection.parent_id].append(detection)
+    layouts = result.raw.get(LAYOUTS_KEY, {})
+    balance_codes = {IssueCode.TRACKER_STRING_BALANCE_FAILED.value, IssueCode.NODE_HAS_NO_TRACKERS.value}
+    geometry_issues: dict[str, list[RecognitionIssue]] = {}
+
+    def rebuild_node(node: NodeDraft, inv_direction: PanelOrientation) -> NodeDraft:
+        orientation = inv_direction if node.inherits_panel_orientation else PanelOrientation.from_value(
+            node.panel_orientation or inv_direction.value,
+        )
+        detected = detections.get(node.recognition_id)
+        if rebuild_trackers and detected is not None and "rows" not in node.manual_fields:
+            layout = layouts.get(node.recognition_id)
+            trackers = [item for item in children[node.recognition_id] if item.kind == "Tracker"]
+            boxes = [item for item in children[node.recognition_id] if item.kind == "Box"]
+            if layout and layout.get("type") == "continuation":
+                from .continuation import inputs
+
+                trackers, boxes = inputs(result, node, layout)
+            rebuilt, issues = _build_node(
+                ArrayLayoutPageInput(detected.page_number, b""),
+                node.recognition_id, node.name, "",
+                DetectionResult(detected.label or "Node", detected.confidence, detected.bbox, detected.source),
+                trackers, boxes, node.ocr_string_count, definitions, definition_identifiers,
+                orientation, node.offset_snap_step_strings,
+                has_ocr_string_count=node.has_ocr_string_count, matchline_layout=layout, lynx_mode=lynx,
+            )
+            geometry_issues[node.recognition_id] = [issue for issue in issues if issue.code in balance_codes]
+            old_rows = {row.recognition_id: row for row in node.rows}
+            rows = []
+            for row in rebuilt.rows:
+                previous = old_rows.get(row.recognition_id)
+                if previous is not None:
+                    row = replace(row, name=previous.name, state=previous.state)
+                rows.append(row)
+            return replace(node, rows=tuple(rows), tracker_counts=rebuilt.tracker_counts,
+                           panel_orientation=orientation.value)
+
+        if node.panel_orientation != orientation.value and node.rows:
+            return recalculate_node(
+                node, orientation, node.offset_snap_step_strings,
+                inherit_orientation=node.inherits_panel_orientation,
+                inherit_snap_step=node.inherits_offset_snap_step,
+                tracker_definitions=definitions,
+            )
+        if rebuild_trackers and node.rows:
+            _, counts = summarize_node_rows(node, tracker_definitions=definitions)
+            return replace(node, tracker_counts=counts)
+        if node.inherits_panel_orientation and node.panel_orientation != orientation.value:
+            return replace(node, panel_orientation=orientation.value)
+        return node
+
+    invs = []
+    for inv in tree.invs:
+        inv_direction = direction if inv.inherits_panel_orientation else PanelOrientation.from_value(
+            inv.panel_orientation or direction.value,
+        )
+        invs.append(replace(inv, panel_orientation=inv_direction.value,
+                            nodes=tuple(rebuild_node(node, inv_direction) for node in inv.nodes)))
+    if not rebuild_trackers and tuple(invs) == tree.invs:
+        return result
+
+    updated = replace(result, reviewed_tree=replace(
+        tree, invs=tuple(invs), length_identifiers=identifiers if rebuild_trackers else tree.length_identifiers,
+    ))
+    if geometry_issues:
+        issues = [item for item in result.all_issues
+                  if not (item.entity_id in geometry_issues and item.code in balance_codes)]
+        issues.extend(issue for group in geometry_issues.values() for issue in group)
+        updated = with_issues(updated, issues)
+        if lynx:
+            from .continuation import remeasure
+
+            scales = {scale.page_number: scale for scale in tree.page_scales}
+            invs = tuple(
+                remeasure(updated, inv, scales.get(inv.page), definitions)
+                if inv.page in pages and any(node.recognition_id in geometry_issues for node in inv.nodes)
+                else inv
+                for inv in updated.reviewed_tree.invs
+            )
+            updated = replace(updated, reviewed_tree=replace(updated.reviewed_tree, invs=invs))
+    if lynx:
+        from .lynx_service import refresh_lynx_issues
+
+        updated = refresh_lynx_issues(updated, definitions)
+    if rebuild_trackers:
+        updated = annotate_tracker_length_outliers(updated, definitions)
+    return updated
 
 
 def _equipment_family(table: BlockDiagramTableResult | None, names: tuple[str, ...]) -> str:
     if table is not None:
+        if table.equipment_family in {"CB", "CMB"}:
+            return "CBX"
         if table.equipment_family in {"CBX", "LBD"}:
             return table.equipment_family
         value = table.project_type.upper()
-        if value in {"CBX", "IBEX"}:
+        if value in {"CB", "CMB", "CBX", "IBEX"}:
             return "CBX"
         if value in {"LBD", "LYNX"}:
             return "LBD"
     joined = " ".join(names).upper()
-    if "CBX" in joined:
+    if re.search(r"(?<![A-Z])(?:CBX|CMB|CB)(?![A-Z])", joined):
         return "CBX"
     if "LBD" in joined or "LYNX" in joined:
         return "LBD"
@@ -1971,24 +2315,13 @@ def _detection_order(item) -> tuple[float, float]:
     return (y, x)
 
 
-def _intersection_over_union(left: BoundingBox, right: BoundingBox) -> float:
-    """Return the conventional intersection-over-union for two xyxy boxes."""
-
-    intersection_width = max(0.0, min(left.x2, right.x2) - max(left.x1, right.x1))
-    intersection_height = max(0.0, min(left.y2, right.y2) - max(left.y1, right.y1))
-    intersection = intersection_width * intersection_height
-    left_area = max(0.0, left.x2 - left.x1) * max(0.0, left.y2 - left.y1)
-    right_area = max(0.0, right.x2 - right.x1) * max(0.0, right.y2 - right.y1)
-    union = left_area + right_area - intersection
-    return intersection / union if union > 0.0 else 0.0
-
-
 def _overlapping_pairs(
     detections: Sequence[object],
-    threshold: float = OVERLAP_ISSUE_IOU_THRESHOLD,
+    threshold: float | None = None,
 ) -> tuple[tuple[int, int, float], ...]:
     """Return index pairs whose boxes overlap strictly above ``threshold``."""
 
+    threshold = GeometryConfig.from_env().agent3_overlap_issue_iou if threshold is None else threshold
     pairs: list[tuple[int, int, float]] = []
     for left_index in range(len(detections)):
         left_box = getattr(detections[left_index], "box")
@@ -2238,9 +2571,12 @@ def replace_table_rows_and_recalculate(
             orientation,
             node.offset_snap_step_strings,
             has_ocr_string_count=has_ocr_string_count,
+            matchline_layout=result.raw.get(LAYOUTS_KEY, {}).get(node.recognition_id),
+            lynx_mode=result.reviewed_tree.project_type == "LYNX",
         )
         rebuilt_issues[node.recognition_id] = node_issues
-        if not rebuilt.tracker_counts and node.tracker_counts:
+        preserve_rows = not rebuilt.tracker_counts and bool(node.tracker_counts)
+        if preserve_rows:
             # The reviewed string count cannot be balanced by the detected
             # Trackers. Keep the previous Rows so the manual edit replaces
             # only the OCR reference and Agent4 compares that reference
@@ -2255,6 +2591,17 @@ def replace_table_rows_and_recalculate(
             state=node.state,
             inherits_panel_orientation=node.inherits_panel_orientation,
             inherits_offset_snap_step=node.inherits_offset_snap_step,
+            associated_box=node.associated_box,
+            associated_box_id=node.associated_box_id,
+            total_cab_length=node.total_cab_length,
+            total_horizontal_cab_length=node.total_horizontal_cab_length,
+            total_vertical_cab_length=node.total_vertical_cab_length,
+            rows_crossed=node.rows_crossed,
+            cab_path=node.cab_path,
+            cab_internal_path=node.cab_internal_path,
+            cab_status=node.cab_status,
+            manual_fields=node.manual_fields if preserve_rows else tuple(field for field in node.manual_fields if field!="rows"),
+            special_row=node.special_row if result.reviewed_tree.project_type=="LYNX" else rebuilt.special_row,
         )
 
     tree = replace(
@@ -2272,22 +2619,32 @@ def replace_table_rows_and_recalculate(
         for page in result.pages
     )
     updated = replace(result, reviewed_tree=tree, pages=pages)
-    geometry_codes = {
-        IssueCode.TRACKER_STRING_BALANCE_FAILED.value,
-        IssueCode.NODE_HAS_NO_TRACKERS.value,
-        IssueCode.NODE_HAS_NO_BOX.value,
-        IssueCode.NODE_HAS_MULTIPLE_BOXES.value,
-        IssueCode.SINGLE_ROW_BOX_POSITION_AMBIGUOUS.value,
-    }
     issues = [
         issue for issue in updated.all_issues
-        if not (issue.entity_id in rebuilt_issues and issue.code in geometry_codes)
+        if not (issue.entity_id in rebuilt_issues and issue.code in NODE_GEOMETRY_ISSUE_CODES)
     ]
     issues.extend(issue for group in rebuilt_issues.values() for issue in group)
     updated = with_issues(updated, issues)
+    if updated.reviewed_tree.project_type == "LYNX":
+        from .lynx_service import remeasure_lynx_inv, refresh_lynx_issues
+
+        # Validate the final Rows. Before CAB remeasurement, LYNX Rows have
+        # neither racking entries nor the pending-CAB markers used by the summary.
+        page_by_number = {page.page_number: page for page in updated.pages}
+        scales = {scale.page_number: scale for scale in updated.reviewed_tree.page_scales}
+        invs = tuple(
+            remeasure_lynx_inv(
+                inv, page_by_number[inv.page], scales.get(inv.page), request.tracker_definitions
+            )
+            if inv.page in page_by_number else inv
+            for inv in updated.reviewed_tree.invs
+        )
+        updated = replace(updated, reviewed_tree=replace(updated.reviewed_tree, invs=invs))
+        updated = refresh_lynx_issues(updated, request.tracker_definitions)
     updated = refresh_review_issues(
         updated, result,
         tracker_definitions=request.tracker_definitions,
         expected_inv_names=request.expected_inv_names,
+        reviewed_table_pages=(page_number,),
     )
     return annotate_tracker_length_outliers(updated, request.tracker_definitions)

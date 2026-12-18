@@ -3,7 +3,7 @@
 from .client import LlmClient
 from .factory import create_llm_provider_from_env
 from .providers import (
-    BedrockLlmProvider,
+    BedrockOpenAIProvider,
     OpenRouterLlmProvider,
     QwenLlmProvider,
 )
@@ -16,7 +16,7 @@ from .types import (
 )
 
 __all__ = [
-    "BedrockLlmProvider",
+    "BedrockOpenAIProvider",
     "ChatMessage",
     "LlmClient",
     "LlmCompletionResult",

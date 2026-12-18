@@ -1,177 +1,36 @@
-# Count and Design：Codex、MCP 与 Agent 工作流技术架构
+# Count and Design 的 MCP 与识别工作流
 
-> 核对日期：2026-11-02。本文依据当前工作区源码（包含尚未提交的修改），描述已实现行为。模型服务与并发参数可由环境配置覆盖；文中的默认策略指代码默认值。图中的 Agent1–4 是应用内部的业务阶段。
->
-> 阅读方式：支持 Mermaid 的 Markdown 查看器可直接渲染本文流程图；普通文本查看器会显示图表源码。
+Codex 通过 STDIO 调用 [MCP 服务](../src/count_and_design/integration/mcp_server.py)。服务通过本地 HTTP 找到选中的桌面窗口，将工具调用交给窗口的 Gateway。界面和 MCP 使用同一个识别工作流与复核服务。`cand` 也可连接该窗口并调用 Gateway 操作。窗口生命周期、线程与协议见 [桌面会话架构](SESSION_ARCHITECTURE.md)，运行方式见 [Codex 接入与复核](CODEX_INTEGRATION.md)。
 
-## 1. 系统职责与总体架构
+## MCP 工具清单与业务映射
 
-Codex 根据用户任务读取结果、分析图纸、选择工具并提出修正。MCP 服务注册工具，将调用送到指定桌面窗口。Count and Design 持有项目与识别状态，执行模型推理、几何重建、校验和界面刷新。
-
-| 组成 | 主要职责 | 关键实现 |
-| --- | --- | --- |
-| Codex | 理解任务、编排工具、查看证据、分析疑点、提出修改 | 通过 MCP Client 调用工具 |
-| MCP 服务进程 | 工具注册、参数描述、窗口发现与连接、请求转发、图片封装 | `FastMCP`、`BridgeClient` |
-| 桌面 GUI 进程 | 业务状态、任务控制、审阅会话、纠错发布、界面同步 | `GuiBridge`、`ReviewSession`、ViewModel |
-| Agent3 子进程 | 隔离阻塞网络调用与本地 ONNX 推理，提供可终止的执行边界 | `Agent3ProcessRunner` |
-| 外部 AI 服务 | Embedding、OCR、视觉模型推理 | `application/ai/` 中的客户端和 Provider |
-
-```mermaid
-flowchart TB
-    User["用户任务"] <--> Codex["Codex：分析与工具编排"]
-    Codex <-->|"MCP / stdio"| MCP["MCP 服务进程：FastMCP"]
-    MCP <--> Client["BridgeClient：选择窗口、启动和转发"]
-    Discovery[("bridge.json：window_id / pid / url / token")]
-    Client -->|"读取连接信息"| Discovery
-
-    subgraph GUI["Count and Design GUI 进程"]
-        HTTP["GuiBridge：127.0.0.1 随机端口 /tools"]
-        Queue["请求队列 + Future"]
-        Qt["Qt 主线程：QTimer / dispatch"]
-        Review["ReviewSession / StageReview"]
-        VM["AIStatisticsViewModel"]
-        WF["AIStatisticsWorkflow"]
-        Views["AI Statistics 界面"]
-        HTTP <--> Queue
-        Queue <--> Qt
-        Qt --> Review
-        Qt --> VM
-        Review <--> VM
-        VM <--> WF
-        VM -->|"state_changed"| Views
-    end
-
-    Client <-->|"HTTP JSON + Bearer Token"| HTTP
-    HTTP -->|"启动时写入"| Discovery
-    VM --> Workers["QThread / Agent3 子进程"]
-    Workers --> WF
-    Workers --> Models["本地 YOLO ONNX / 外部 AI 服务"]
-    Review --> Files[("证据、审计与结果文件")]
-```
-
-### 1.1 应用内部的分层关系
-
-```mermaid
-flowchart TB
-    Views["Views / Controllers：界面和用户动作"]
-    VM["ViewModels：状态、信号、后台任务协调"]
-    App["Application：项目会话、工作流与业务服务"]
-    Domain["Domain Models：Project / Inv / Node / Row / 产品与组件"]
-    AI["AI 适配：YOLO / OCR / LLM / Embedding"]
-    Persistence["持久化：项目 JSON、版本树、完整性校验"]
-    Business["产品生成、数据填充、压降计算与导出"]
-    Views --> VM --> App
-    App --> Domain
-    App --> AI
-    App --> Persistence
-    App --> Business
-    Business --> Domain
-```
-
-当前 MCP 主要连接 AI Statistics 的识别与复核流程。正式 Count 项目由 `AppViewModel` / `ProjectSession` 管理，识别草稿经过既有确认、校验和导入流程后进入正式项目。
-
-## 2. MCP 的实现与调用链
-
-### 2.1 入口、工具注册与传输
-
-同一个打包 EXE 通过参数选择运行模式：
-
-- `--mcp`：进入 `integration/mcp_server.py`，执行 `create_server().run(transport="stdio")`。
-- GUI 模式：启动 PySide6 窗口；`--codex-bridge <discovery.json>` 指定桥接发现文件。打包版普通启动默认启用桥接。
-- MCP 通过 `BridgeClient.start()` 连接已有窗口，必要时启动带桥接参数的 GUI 进程。
-
-MCP 工具通过 `@server.tool()` 注册。FastMCP 根据函数签名、类型注解和文档字符串描述工具及参数。典型工具包装如下：
-
-```python
-@server.tool()
-def start_recognition(
-    stage: str | int = "all",
-    panel_orientation: str | None = None,
-) -> dict:
-    return client.call(
-        "start_recognition",
-        stage=stage,
-        panel_orientation=panel_orientation,
-    )
-```
-
-`BridgeClient` 读取目标窗口的发现文件，将其转换为本机 HTTP 请求：
-
-```json
-{
-  "tool": "start_recognition",
-  "arguments": {
-    "stage": 0,
-    "panel_orientation": null
-  }
-}
-```
-
-两段传输分别是 Codex 与 MCP 服务之间的 stdio，以及 MCP 服务与 GUI 之间的本机 HTTP。GUI HTTP 请求要求匹配随机 Bearer Token，并拒绝带浏览器 Origin 的请求。发现文件保存连接元数据与令牌；它不承担项目数据存储。
-
-### 2.2 为什么需要 Qt 主线程桥接
-
-HTTP 服务使用 `ThreadingHTTPServer` 接收请求，将请求和一个 `Future` 放入队列。Qt 主线程上的 `QTimer` 每 100ms 调度一次，每次最多处理一个命令。工具执行结果写回 Future，再沿 HTTP、MCP 返回 Codex。
-
-这样，工具侧和用户界面侧可以共用同一个 ViewModel 与 Workflow，所有桥接业务访问都经过 Qt 主线程。耗时识别通过后台任务执行。
-
-```mermaid
-sequenceDiagram
-    participant C as Codex
-    participant M as FastMCP
-    participant B as BridgeClient
-    participant H as HTTP线程
-    participant Q as Qt主线程
-    participant W as ViewModel与后台任务
-    C->>M: start_recognition(stage=0)
-    M->>B: client.call(...)
-    B->>H: POST /tools + Bearer Token
-    H->>H: 校验请求并创建 Future
-    H->>Q: 请求入队
-    Q->>Q: QTimer 取出请求并 dispatch
-    Q->>Q: 检查任务状态和阶段前置条件
-    Q->>W: start_ai_model()
-    Q-->>H: 返回 job_id 和任务状态
-    H-->>B: JSON 响应
-    B-->>M: 结果
-    M-->>C: 工具返回
-    loop 查询进度
-        C->>M: get_job_status(job_id)
-        M->>B: 转发
-        B->>H: 查询请求
-        H->>Q: 队列分发
-        Q-->>C: queued / running / completed / failed / cancelled
-    end
-    W->>Q: 完成结果与信号
-    Q->>Q: 界面刷新，任务标记 review_required
-```
-
-识别工具返回任务句柄，调用方通过状态工具查询完成情况。当前实现没有自动唤醒已结束 Codex 对话的机制。
-
-## 3. MCP 工具清单与业务映射
-
-当前 `create_server()` 共注册 **14 个工具**。
+MCP 工具以 `create_server()` 的注册结果及运行实例的 `tools/list` 为准；下表列出当前源码的完整工具集合。CAB、Cluster、续接等语义操作复用 `preview_corrections`，不单独计为工具，详见 [语义纠错接口](MCP_SEMANTIC_CORRECTIONS.md)。旧 EXE 不会因源码或 Skill 更新自动获得新能力。
 
 | 分组 | 工具 | 参数摘要 | 对应业务与返回内容 |
 | --- | --- | --- | --- |
 | 会话 | `list_sessions` | 无 | 列出存活窗口、项目/PDF 状态和当前选择 |
 | 会话 | `start_session` | `new_window=False`, `window_id=None` | 连接或启动窗口；后续工具面向该窗口 |
-| 输入 | `import_pdf` | `path`, `replace_existing=False` | 导入绝对路径 PDF；保护窗口中已有图纸 |
+| 输入 | `import_pdf` | `path`, `project_type`, `eor`, `replace_existing=False` | Project Type 与 EOR 必填；替换已打开的图纸须显式启用 |
 | 执行 | `start_recognition` | `stage="all"`, `panel_orientation=None` | 启动一个阶段，返回 `job_id` |
-| 执行 | `get_job_status` | `job_id=None` | 返回任务、进度、阶段和排队状态 |
-| 执行 | `cancel_recognition` | 无 | 取消所选窗口等待或运行中的任务 |
+| 执行 | `get_job_status` | `job_id=None`, `detail="compact"` | 返回任务、进度、阶段和排队状态；full 保留已完成比例尺任务的完整候选 |
+| 执行 | `cancel_recognition` | 无 | 取消所选窗口当前识别、比例尺预览或修复计划；已发布批次不回滚 |
 | 读取 | `get_project_context` | `detail="compact"`, `stage=None` | 项目版本、分类、提取结果、识别诊断、已有证据索引 |
-| 读取 | `list_review_issues` | `page_number`, `severity`, `offset=0`, `limit=50` | 分页读取识别疑点 |
-| 证据 | `get_review_evidence` | `page_number`, `bbox=None`, `max_size=1600` | 原图、可用叠加图、实体/表格数据和 `evidence_id` |
+| 读取 | `list_review_issues` | `page_number`, `level`, `stage`, `view=groups`, `offset=0`, `limit=50` | 按因果组读取识别疑点；`view=flat` 返回原始观察 |
+| 证据 | `get_review_evidence` | `page_number`, `bbox=None`, `max_size=None`, `native=False` | 原图、可用叠加图、实体/表格数据和 `evidence_id`；native 使用 PDF 原生局部渲染 |
 | 预览 | `preview_stage_corrections` | 项目、版本、阶段、修改、证据和原因 | Agent1 分类或 Agent2 完整提取数据的修改预览 |
-| 预览 | `preview_corrections` | 项目、版本、`operations`、证据 | Agent3 语义修改预览，返回几何、问题和校验变化 |
-| 提交 | `apply_corrections` | 项目、版本、`preview_id`、`request_id` | 提交两类预览，记录审计、发布并返回回执 |
-| 审阅 | `confirm_stage_review` | 项目、版本、阶段、证据、`notes` | 记录阶段审阅结论并确认工作流阶段 |
-| 导出 | `get_review_summary` | 无 | 复核结果、Agent4 比较、修正历史与人工待处理清单 |
+| 预览 | `preview_corrections` | 项目、版本、`operations`、证据、`detail="compact"` | Agent3 语义修改预览；full 保留候选 Rows、路径及详细检查；compact 完整候选位于 details_path |
+| 预览 | `preview_inv_names` | 项目、版本、`renames`、证据、原因 | 精确批量修正目录及页面 INV 名称，保留设备、Rows、CAB 和续接 |
+| 预览 | `preview_project_context` | 项目、版本、Project Type、EOR、原因 | 已有项目属性原地修正预览，保留识别草稿、使阶段需重新复核 |
+| 提交 | `apply_corrections` | 项目、版本、`preview_id`、`request_id` | 提交上述预览，记录审计、发布并返回回执 |
+| 执行 | `start_repair_plan` | 项目、版本、`operations`、证据、`batch_size`、`request_id` | 启动已审阅后台计划，通过检查的批次会自动发布；可能部分成功 |
+| 执行 | `resume_repair_plan` | 项目、`plan_id` 或 `plan_path`、可选证据 | 恢复保存计划，核对发布状态，不重放已发布批次 |
+| 读取 | `get_repair_plan` | 项目、`plan_id` | 读取进度、阻塞组、发布回执及最终检查 |
+| 审阅 | `confirm_stage_review` | 项目、版本、阶段、证据、`notes`、`panel_orientation=None` | 记录阶段审阅；stage=1 必须已有或传入图纸对应的面板方向 |
+| 导出 | `get_review_summary` | `detail="compact"` | 复核结果、Agent4 比较、修正历史与人工待处理清单；full 返回完整比较 |
 
 `get_review_evidence` 将图片包装为 MCP `ImageContent`，元数据包装为 `TextContent`。Codex 能同时获得可看的图和后续纠错引用的证据 ID。
 
-### 3.1 工具调用的业务顺序
+### 工具调用的业务顺序
 
 ```mermaid
 flowchart TB
@@ -196,12 +55,12 @@ flowchart TB
 重要语义：
 
 1. `stage=0/1/2` 对应 Agent1/2/3。`stage="all"` 每次选择一个接下来要执行的阶段，不会绕过阶段审阅连续跑完。
-2. 后续阶段启动时，桥接层检查前序阶段审阅记录和工作流确认状态。
-3. 阶段审阅允许 `evidence_ids=[]`，可以先依据已有结果做分流分析；实际修改要求当前版本的图像证据覆盖修改页。
-4. 上传或识别期间，桥接层拒绝纠错预览、提交和阶段确认等冲突操作。
+2. 通过 MCP 或 `cand` 启动后续阶段时，应用层检查前序阶段的审阅记录和工作流确认状态。GUI 的阶段确认也会写入审阅记录。
+3. 结果审阅可使用 `evidence_ids=[]`。实际修改要求当前版本的图像证据覆盖修改页。Agent1 若仍有 Array Layout 中断页，需要有效原图证据与 `gap_resolutions`，或者依据原图更正分类。临界分数页可选择性复核。
+4. 上传或识别期间，应用层拒绝纠错预览、提交和阶段确认等冲突操作。
 5. Agent4 在 Agent3 确认后进入校验阶段；预览和结果汇总也会调用其校验服务。当前没有独立的 Agent4 MCP tool。
 
-## 4. Agent 阶段与数据契约
+## Agent 阶段与数据契约
 
 这些 Agent 是工作流中的业务模块。其内部根据任务组合视觉模型、向量匹配和确定性算法；Agent4 执行本地校验计算。
 
@@ -209,7 +68,7 @@ flowchart TB
 | --- | --- | --- | --- | --- |
 | Agent1 页面分类 | PDF、页数、分类向量库 | PDF 渲染、Embedding、相似度匹配 | `PageClassificationResult` | `page_classification.py` |
 | Agent2 总图信息 | Overall Layout 页图像 | 表格定位、视觉结构化提取、完整性检查 | `OverallSiteExtraction` 序列 | `info_recognition/overall_site.py` |
-| Agent3 元素识别 | Array Layout 图像、Tracker 定义、INV 参考、方向和设置 | YOLO、表格识别、名称读取与复核、几何构建 | `ElementRecognitionResult`、`ReviewedTree`、疑点 | `element_recognition/` |
+| Agent3 元素识别 | Array Layout 图像、Tracker 定义、INV 参考、方向和设置 | YOLO、表格识别、名称读取、几何构建 | `ElementRecognitionResult`、`ReviewedTree`、疑点 | `element_recognition/` |
 | Agent4 结果校验 | 总图汇总数据、复核结构与表格参考 | Node / INV / Tracker 类型 / 总量比较 | `ValidationReport`、可导入结构 | `validation/` |
 
 ```mermaid
@@ -226,9 +85,9 @@ flowchart TB
     Import --> Domain["正式 Project / Inv / Node / Row"]
 ```
 
-## 5. Agent1：页面分类内部流程
+## Agent1 页面分类
 
-### 5.1 处理步骤
+### 处理步骤
 
 1. 校验 PDF 当前页数与上传时记录一致，加载 Embedding 客户端与分类参考向量。
 2. 使用受控进程池渲染分类用页面图像和缩略图，并通过在途数量限制约束资源占用。
@@ -256,7 +115,7 @@ flowchart TB
     Merge --> Review["分类审阅：阈值附近、阵列页间断等疑点"]
 ```
 
-### 5.2 输出与复核关注点
+### 输出与复核关注点
 
 输出包含页码、页面类型、类别评分、来源信息与缩略图；高分辨率图像由后续流程按需获取。分类参考由本地分类向量库提供，相关存储支持 SQLite。
 
@@ -264,13 +123,13 @@ flowchart TB
 
 需要修改时使用 `preview_stage_corrections(stage=0)`。提交分类修改会使 Agent2、Agent3、Agent4 下游结果失效。
 
-## 6. Agent2：总图信息识别内部流程
+## Agent2 总图信息识别
 
-### 6.1 表格定位与提取
+### 表格定位与提取
 
 输入为 Agent1 识别出的 Overall Layout 页。主要读取 Tracker 规格/汇总信息和设备 INV 信息，为 Agent3 提供类型定义与设备参考，为 Agent4 提供独立汇总参考。
 
-代码默认策略是 `yolo_glm`。可配置策略包括 `yolo_glm`、`yolo_claude`、`mineru_glm`、`mineru_claude`。GLM 经 OpenRouter 调用，Claude 经 Bedrock 调用，实际端点和模型由配置决定。
+部署默认策略为 `yolo_glm`，也可选择 `mineru_glm`。两种策略都通过配置的 OpenRouter 模型链提取表格。
 
 ```mermaid
 flowchart TB
@@ -281,7 +140,7 @@ flowchart TB
     Quality -->|"需回退或恢复"| Miner["MinerU 版面解析与定位回退"]
     Strategy -->|"mineru_*"| Miner
     Miner --> Crop
-    Crop --> Vision["GLM / Claude：结构化视觉提取"]
+    Crop --> Vision["OpenRouter：结构化视觉提取"]
     Vision --> Check["解析 JSON，检查 Tracker 列和 INV 信息"]
     Check --> Retry["按需重试不完整列或恢复遗漏 INV 表格"]
     Retry --> Parsed["OverallSiteExtraction 与警告、定位元数据"]
@@ -291,7 +150,7 @@ flowchart TB
 
 定位回退和恢复是按结果触发的分支；一次成功请求无需执行所有回退步骤。多页总图有批量准备和提取路径，单页走单页提取路径，之后统一合并重复总图，避免重复统计。
 
-### 6.2 主要数据
+### 主要数据
 
 | 信息 | 用途 |
 | --- | --- |
@@ -305,17 +164,17 @@ flowchart TB
 
 需要修改时使用 `preview_stage_corrections(stage=1)`，按上下文结构提交完整提取列表，并覆盖所有 Overall Layout 页。提交后 Agent3、Agent4 下游结果失效。
 
-## 7. Agent3：元素识别、名称理解与几何构建
+## Agent3 元素识别、名称理解与几何构建
 
 Agent3 是内部最复杂的阶段。它将视觉检测、表格参考和名称匹配组合成可编辑的工程结构草稿。
 
-### 7.1 输入与执行边界
+### 输入与执行边界
 
 `ElementRecognitionRequest` 携带阵列页、Tracker 定义、预期 INV、方向和 INV 专属设置等信息。生产路径通过 `Agent3ProcessRunner` 启动 `spawn` 子进程，使用单向 Pipe 向父进程传递进度和结果。
 
 取消时可以终止该子进程，从而打断进程内正在运行的阻塞 HTTP 或 ONNX 工作。通过依赖注入提供的识别器仍可采用进程内执行路径，主要用于测试和集成。
 
-### 7.2 单页内部处理框架
+### 单页内部处理框架
 
 ```mermaid
 flowchart TB
@@ -328,35 +187,32 @@ flowchart TB
     Box --> Parent
     Parent --> Crop["从高分辨率图像裁剪并压缩 Node 区域"]
     Table --> Rows["INV / Node 名称与串数表格参考"]
-    Crop --> Read["Node 名称读取：默认 Qwen，可配置 Provider"]
+    Crop --> Read["Node 名称读取：视觉模型或 System One 候选打分"]
     Rows --> Read
     Read --> Match["名称归一化、表格匹配、占位与疑点"]
-    Match --> Review["可选 Claude 整页名称与 INV 一致性复核"]
-    Rows --> Review
-    Review --> Geometry["几何构建：类型分配、Row 分组、偏移和 Box Position"]
+    Match --> Geometry["几何构建：类型分配、Row 分组、偏移和 Box Position"]
     Parent --> Geometry
     Contract["Tracker 定义、方向、步长与 INV 设置"] --> Geometry
     Geometry --> Page["ElementPageResult + InvDraft + 问题与调试数据"]
     Page --> Merge["跨页聚合：稳定页序、ReviewedTree、疑点"]
 ```
 
-### 7.3 表格识别分支
+### 表格识别分支
 
-`BlockDiagramTableRecognizer` 默认采用 `yolo_claude`。还支持 `yolo_glm`、`mineru_claude`。YOLO 使用 `block_schedule` 模型定位，低可信度或定位异常时按实现进入 MinerU 回退；之后裁剪区域，交给配置的视觉模型提取 INV、Node 和串数等字段。
+`BlockDiagramTableRecognizer` 的部署默认值为 `yolo_glm`，也可选择 `mineru_glm`。YOLO 使用 `block_schedule` 模型定位，低可信度或定位异常时按实现进入 MinerU 回退；之后裁剪区域，交给配置的视觉模型提取 INV、Node 和串数等字段。
 
-表格不仅是最终校验参考，也用于约束 Node 名称读取，因此存在真实的数据依赖：**表格结果 → Node 名称读取 → 整页名称复核 → 几何构建**。
+表格不仅是最终校验参考，也用于约束 Node 名称读取，因此存在真实的数据依赖：**表格结果 → Node 名称读取 → 几何构建**。
 
-### 7.4 检测、归属与名称
+### 检测、归属与名称
 
 - `node_tracker_yolov8n.onnx` 检测 Node / Tracker，`box_yolov8n.onnx` 检测 Box。
 - 检测使用缩放副本，结果映射回完整页面坐标。可选线条增强只作用于 Tracker / Box 检测副本。
 - Tracker 优先根据中心点包含关系归属 Node；Box 使用包含关系，再按最近且未配对的 Node 边缘进行补充分配。
 - 归属失败、检测框重叠、缺少 Tracker / Box 或一个 Node 对应多个 Box 等情况进入问题列表。
-- Node 名称读取保留原图方向，当前服务路径使用单一原始方向读取。默认通过 Qwen，配置 `LLM_PROVIDER` 后可切换支持的 Provider。
+- Node 名称读取保留原图方向，当前服务路径使用单一原始方向读取。默认的 `AGENT3_NODE_NAME_PROVIDER=llm` 按 `LLM_PROVIDER` 选择 Qwen 或 OpenRouter。设为 `systemone` 时，根据该页表格的候选名称打分，后端由 `SYSTEMONE_BACKEND` 选择。详见 [System One 名称读取](AGENT3_NODE_NAME_SYSTEMONE.md)。
 - 名称归一化支持设备标识组件顺序变化，并与表格名称匹配。无匹配或读取失败时保留可追踪的占位名称和疑点。
-- 可选 Claude 整页复核使用页面、表格行、编号、候选名称及 bbox 检查一致性；失败时保留已有读取结果并记录问题。
 
-### 7.5 几何构建如何形成业务结构
+### 几何构建
 
 `_build_node()` 与 `geometry.py` 将检测和表格信息转换为 `NodeDraft` / `RowDraft`：
 
@@ -367,7 +223,7 @@ flowchart TB
 5. 从生成的 Rows 派生结构 Tracker 计数，同时保留独立的表格 OCR 串数，供 Agent4 对比。
 6. 保存来源页、实体 ID、bbox、模型来源、识别状态和问题。
 
-### 7.6 单个 Agent3 内部的并发
+### 单个 Agent3 内部的并发
 
 ```mermaid
 flowchart TB
@@ -378,15 +234,14 @@ flowchart TB
     Table --> Ready["依赖 Future 完成"]
     Yield --> Ready
     Ready --> OCR["ocr_pool：Node 名称请求"]
-    OCR --> Review["review_pool：整页复核"]
-    Review --> Resume["pipeline.submit_page：恢复页阶段"]
+    OCR --> Resume["pipeline.submit_page：恢复页阶段"]
     Resume --> Geometry["page_pool：几何构建与输出"]
     Geometry --> Sort["按原页序聚合结果"]
 ```
 
 该图按单页依赖关系展开；多个页面可交叠执行。等待网络 Future 时页生成器退出本地工作线程，依赖完成后再恢复，避免慢表格或 OCR 长时间占住页处理线程。裁剪压缩后尽早释放完整位图，线程池及 YOLO 路由继续约束在途工作量和 CPU 预算。
 
-## 8. Agent4：确定性校验与正式项目导入
+## Agent4 确定性校验与正式项目导入
 
 Agent4 的主要入口为 `Agent4ValidationService.validate()`。输入包含 Agent2 汇总参考和 Agent3 复核结构/表格数据，输出 `ValidationReport`。
 
@@ -412,9 +267,9 @@ flowchart TB
 - `validation_report_to_export_payload()` 生成项目类型、长度标识与 INV/Node/Row 结构。
 - 既有 GUI 导入调用 `import_agent4_payload_to_project()`，更新正式项目树、合并长度标识并重新绑定引用。当前 MCP 工具集中没有独立的导入 Count 工具。
 
-## 9. 纠错闭环：证据、预览、提交与发布验证
+## 纠错的证据、预览、提交与发布验证
 
-### 9.1 处理框架
+### 处理流程
 
 ```mermaid
 flowchart TB
@@ -430,7 +285,7 @@ flowchart TB
     Checks --> Preview
     Preview --> Apply["apply_corrections：检查预览与 request_id"]
     Apply --> Audit["写入 prepared 审计：before / after"]
-    Audit --> Publish["通过 ViewModel 发布结果，刷新 GUI 与 revision"]
+    Audit --> Publish["由 RecognitionSession 发布结果，刷新 GUI 与 revision"]
     Publish --> Verify["校验实际发布结果与预览是否一致"]
     Verify --> Receipt["保存 applied 审计与回执"]
     Receipt --> Context
@@ -438,7 +293,7 @@ flowchart TB
 
 几何修改复用生产构建算法。预览只重建几何或计数输入变化的 Node，并检查无关页面与未显式删除的 Node 没有丢失。阶段修改则通过既有分类和提取结果更新方法发布，并使下游结果失效。
 
-### 9.2 Agent3 支持的语义操作
+### Agent3 语义操作
 
 下面的操作作为 `preview_corrections.operations` 传入。它们是同一工具的数据项。
 
@@ -457,7 +312,7 @@ flowchart TB
 
 增加 Node 后，应先提交并获得其实际实体 ID，再添加或迁移子设备。人工待处理项保留在问题和导出清单中，不计入正式设备数量。
 
-### 9.3 一致性标识
+### 一致性标识
 
 | 标识 | 约束 |
 | --- | --- |
@@ -468,57 +323,11 @@ flowchart TB
 | `preview_id` | 指向当前版本已计算好的候选修改 |
 | `request_id` | 当前应用会话内幂等；同 ID 同请求返回原回执，同 ID 不同请求拒绝 |
 
-用户修改结果、重新识别、分类/提取数据或相关设置改变时，`ReviewSession.sync()` 更新 revision、清除旧预览并使相应下游审阅失效。旧证据索引可能仍在内存中，但其 revision 检查无法通过。纯进度通知不改变这些业务版本。
+用户修改结果、重新识别、分类/提取数据或相关设置改变时，`ReviewService.sync()` 更新 revision、清除旧预览并使相应下游审阅失效。旧证据索引可能仍在内存中，但其 revision 检查无法通过。纯进度通知不改变这些业务版本。
 
 工具输入 bbox 为完整渲染页面上的归一化 `xyxy`，左上为原点，页码从 1 开始。裁剪图片不改变坐标基准。内部完整结果和审计可能保留像素坐标，应使用页面 `image_width` / `image_height` 换算。
 
-## 10. 多窗口、任务调度与持久化
-
-### 10.1 窗口选择与跨窗口调度
-
-```mermaid
-flowchart TB
-    Codex["Codex"] --> Sessions["list_sessions / start_session"]
-    Sessions --> Client["BridgeClient：保存选中的 discovery_file"]
-    Client -->|"当前窗口"| A["窗口 A：独立项目、桥接与 ReviewSession"]
-    Client -.->|"切换后"| B["窗口 B：独立项目、桥接与 ReviewSession"]
-    A --> A12["A 的 Agent1 / Agent2：窗口独立通道"]
-    B --> B12["B 的 Agent1 / Agent2：窗口独立通道"]
-    A --> A3["A 的 Agent3 请求"]
-    B --> B3["B 的 Agent3 请求"]
-    A3 --> FIFO[("共享 FIFO：SQLite + OS 文件锁")]
-    B3 --> FIFO
-    FIFO --> Worker["同时一个 Agent3 子进程"]
-```
-
-`start_session(new_window=True)` 创建独立窗口；`start_session(window_id=...)` 选择已列出的窗口。未选择且有多个窗口时要求明确选择。后续工具使用该客户端当前窗口，写入流程中应保持窗口选择稳定。
-
-存在两套不同层面的队列：
-
-| 队列 | 范围 | 用途 |
-| --- | --- | --- |
-| GuiBridge 请求队列 | 每个窗口独立 | 将 HTTP 调用排入 Qt 主线程 |
-| Recognition 准入队列 | Agent1/2 窗口独立；Agent3 跨窗口共享 | 控制识别运行资格，限制 Agent3 内存叠加 |
-
-同一窗口同时运行一个阶段。Agent3 等待期间不会启动对应子进程、加载模型或渲染高分辨率页面。释放 Agent3 运行资格前需要确认原工作线程和子进程已经退出；取消所选窗口任务不取消其他窗口任务。
-
-### 10.2 状态与文件
-
-| 状态或文件 | 所在位置与生命周期 |
-| --- | --- |
-| 识别快照与当前结果 | GUI 的 Workflow / ViewModel |
-| jobs、预览、证据索引、幂等回执 | GUI 内存；重启后不自动恢复 |
-| `bridge.json` | 每个窗口的运行目录；保存连接信息 |
-| 证据图片与 `evidence.json` | `projects/<project_id>/evidence/` |
-| 纠错 before/after 与回执 | `projects/<project_id>/corrections/` |
-| 阶段审阅记录 | `projects/<project_id>/stage-reviews.json`；当前无重启恢复流程 |
-| 复核结果 | `projects/<project_id>/reviewed-result.json` |
-| 人工待处理清单 | `projects/<project_id>/manual-review.json` |
-| 正式 Count 项目 | 项目 JSON，包含领域数据、版本历史和完整性信息 |
-
-上述 `projects/` 位于各窗口桥接文件同级。源码默认运行根目录是 `.codex-runtime`；打包版默认位于用户本地应用数据的 `CountAndDesign/runtime` 下，独立窗口还有各自子目录。
-
-## 11. 结果状态的含义与当前边界
+## 结果状态的含义
 
 - `job.status=completed`：识别阶段已产出结果，仍需审阅。
 - `review_complete`：Agent1、Agent2、Agent3 审阅记录均已存在。
@@ -529,7 +338,7 @@ flowchart TB
 
 当前支持证据驱动的分类、提取结果、检测与结构纠错，以及失败阵列页恢复；没有自动回滚工具。MCP 调用读取和修改的是选中窗口的识别状态，正式 Count 导入继续走现有 GUI 流程。
 
-## 12. 关键源码索引
+## 关键源码索引
 
 以下链接相对于本文所在的 `docs/` 目录，可在仓库 Markdown 查看器中跳转。
 
@@ -539,12 +348,15 @@ flowchart TB
 | GUI 启动与桥接安装 | [main.py](../src/count_and_design/main.py) |
 | MCP 工具与客户端 | [mcp_server.py](../src/count_and_design/integration/mcp_server.py) |
 | 运行路径、发现文件与启动参数 | [runtime.py](../src/count_and_design/integration/runtime.py) |
-| HTTP、Qt 分发与 jobs | [gui_bridge.py](../src/count_and_design/integration/gui_bridge.py) |
-| revision、证据、预览与提交 | [review_session.py](../src/count_and_design/integration/review_session.py) |
-| Agent1/2 修正与阶段确认 | [stage_review.py](../src/count_and_design/integration/stage_review.py) |
-| 语义纠错与几何重建 | [corrections.py](../src/count_and_design/integration/corrections.py) |
-| 修复检查与问题差异 | [verification.py](../src/count_and_design/integration/verification.py) |
-| AI 状态与后台任务协调 | [ai_statistics.py](../src/count_and_design/gui/viewmodels/ai_statistics.py) |
+| Workspace 指令网关 | [gateway.py](../src/count_and_design/application/workspace/gateway.py) |
+| Workspace 权威状态组合 | [session.py](../src/count_and_design/application/workspace/session.py) |
+| Qt-free 识别生命周期 | [recognition.py](../src/count_and_design/application/workspace/recognition.py) |
+| Review 服务与证据/预览/回执 | [review/service.py](../src/count_and_design/application/workspace/review/service.py) |
+| 本地 HTTP 传输 | [bridge/server.py](../src/count_and_design/integration/bridge/server.py) |
+| Qt 识别适配器 | [gui/adapters/ai_statistics.py](../src/count_and_design/gui/adapters/ai_statistics.py) |
+| Project 状态与 revision | [project_session.py](../src/count_and_design/application/project_session.py) |
+| Count 编辑核心 | [count/editor.py](../src/count_and_design/application/count/editor.py) |
+| Count 命令与分发 | [count/commands.py](../src/count_and_design/application/count/commands.py)、[count/bus.py](../src/count_and_design/application/count/bus.py) |
 | Agent1–4 工作流 | [workflow.py](../src/count_and_design/application/ai_statistics/workflow.py) |
 | Agent1 分类 | [page_classification.py](../src/count_and_design/application/ai_statistics/page_classification.py) |
 | 分类向量评分与存储 | [category_vectors.py](../src/count_and_design/application/ai_statistics/category_vectors.py)、[vector_store.py](../src/count_and_design/application/ai_statistics/vector_store.py) |
@@ -553,7 +365,7 @@ flowchart TB
 | Agent3 主流程 | [service.py](../src/count_and_design/application/ai_statistics/element_recognition/service.py) |
 | Agent3 子进程与页调度 | [process_runner.py](../src/count_and_design/application/ai_statistics/element_recognition/process_runner.py)、[pipeline.py](../src/count_and_design/application/ai_statistics/element_recognition/pipeline.py) |
 | Agent3 表格识别 | [recognizer.py](../src/count_and_design/application/ai_statistics/element_recognition/block_diagram_table/recognizer.py) |
-| Agent3 名称读取与整页复核 | [recognizer.py](../src/count_and_design/application/ai_statistics/element_recognition/node_label/recognizer.py)、[reviewer.py](../src/count_and_design/application/ai_statistics/element_recognition/node_label/reviewer.py) |
+| Agent3 名称读取 | [recognizer.py](../src/count_and_design/application/ai_statistics/element_recognition/node_label/recognizer.py) |
 | Agent3 几何算法 | [geometry.py](../src/count_and_design/application/ai_statistics/element_recognition/geometry.py) |
 | Agent4 校验与导入 | [service.py](../src/count_and_design/application/ai_statistics/validation/service.py)、[import_to_count.py](../src/count_and_design/application/ai_statistics/validation/import_to_count.py) |
 | 跨窗口识别队列 | [recognition_queue.py](../src/count_and_design/application/recognition_queue.py) |

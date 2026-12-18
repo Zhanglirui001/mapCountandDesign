@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Any
+from weakref import ref
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 
-from ...application.ai_statistics import import_agent4_payload_to_project
 from ...application.export_workflow import ExportWorkflow
 from ...application.product_generation import (
     ProductGenerationResult,
@@ -28,10 +29,18 @@ from ...application.project import (
 )
 from ...application.ai.ocr.screenshot import DeepSeekOcrService
 from ...application.version_manager import VersionManager
+from ...application.workspace import (
+    CommandContext,
+    ImportToProject,
+    Principal,
+)
 from ... import __version__
 from ...i18n import tr
 from ...models import Project
 from ...file_integrity import IntegrityStatus
+from ...workspace.window import WindowSession
+from ..window_tasks import OwnerThread, WindowTasks
+from ..adapters import WorkspaceAIStatisticsViewModel
 from .count_tab import CountTabViewModel
 from .history_tab import HistoryTabViewModel
 from .length_identifiers_tab import LengthIdentifiersTabViewModel
@@ -46,8 +55,10 @@ class AppViewModel(QObject):
     """Coordinates the main window and tab view models."""
 
     state_changed = Signal(object)
+    external_change = Signal(str, str)
+    _session_event = Signal(object)
 
-    def __init__(self) -> None:
+    def __init__(self, runtime_dir: Path | None = None) -> None:
         super().__init__()
         validation_service = ValidationService()
         product_preset_service = ProductPresetService()
@@ -58,6 +69,12 @@ class AppViewModel(QObject):
         self.ocr_service = DeepSeekOcrService()
 
         self._session = ProjectSession(tr)
+
+        self._owner = OwnerThread(self)
+        self.window_session = WindowSession(self._session, self._owner.call, runtime_dir)
+        self.workspace = self.window_session.workspace
+        self.gateway = self.window_session.gateway
+        self.file_tasks = WindowTasks(self)
         self._data_fill_workflow = DataFillWorkflow()
         self._export_workflow = ExportWorkflow()
         self.count_tab = CountTabViewModel(
@@ -66,6 +83,9 @@ class AppViewModel(QObject):
             rackings_service,
             product_preset_service,
         )
+        # Count-tab edits mutate the shared Project directly, so every one of
+        # them reports here; the session then records and publishes the change.
+        self.count_tab.on_project_changed = self._on_count_project_edited
         self.length_identifiers_tab = LengthIdentifiersTabViewModel()
         self.rackings_tab = RackingsTabViewModel(rackings_service, product_preset_service)
         self.product_presets_tab = ProductPresetsTabViewModel(product_preset_service, pv_panel_service)
@@ -87,7 +107,31 @@ class AppViewModel(QObject):
             self._emit_state,
             self._on_project_edited,
         )
+        # Qt projection of the same workspace.  It owns only the coalescing
+        # timer and signals; all state lives in WorkspaceSession.
+        self.ai_statistics_vm = WorkspaceAIStatisticsViewModel(
+            self.gateway, self.workspace, self
+        )
+        self._session_event.connect(self._apply_external_change, Qt.ConnectionType.QueuedConnection)
+        window_ref = ref(self)
+
+        def on_session_event(event):
+            window = window_ref()
+            if window is not None and getattr(event, "source", ""):
+                window._session_event.emit(event)
+
+        self._external_subscription = self.workspace.events.subscribe(on_session_event)
         self._push_project()
+
+    @Slot(object)
+    def _apply_external_change(self, event):
+        if event.operation in {"import_pdf", "import_to_project", "import_reviewed_to_count"} or event.operation.startswith("count_"):
+            self.synchronize_project()
+        self.external_change.emit(event.source, event.operation)
+
+    def release_session(self):
+        self._external_subscription.close()
+        self.window_session.release()
 
     @property
     def state(self) -> AppState:
@@ -138,6 +182,9 @@ class AppViewModel(QObject):
     # -- file operations ------------------------------------------------
 
     def new_project(self) -> None:
+        before = getattr(self, "before_project_replaced", None)
+        if before is not None:
+            before()
         self._session.new_project()
         self._push_project()
 
@@ -145,23 +192,29 @@ class AppViewModel(QObject):
         self,
         path: str,
         *,
-        normalize_negative_box_positions: bool = False,
+        normalize_negative_special_rows: bool = False,
     ) -> IntegrityStatus:
-        integrity_status = self._session.open_project(
-            path,
-            normalize_negative_box_positions=normalize_negative_box_positions,
+        source_revision = self._session.revision
+        prepared = self.file_tasks.run(
+            lambda: self._session.prepare_open_project(path, normalize_negative_special_rows)
         )
+        if source_revision != self._session.revision:
+            raise RuntimeError("The project changed while the file was being opened")
+        before = getattr(self, "before_project_replaced", None)
+        if before is not None:
+            before()
+        integrity_status = self._session.install_open_project(prepared)
         self._push_project()
         return integrity_status
 
     def save_project(self) -> None:
         if self._session.current_file is None:
             raise ValueError(tr("app.no_save_path", "No save path selected"))
-        self._session.save_project()
+        self._session.save_project(run_io=self.file_tasks.run)
         self._emit_state()
 
     def save_project_as(self, path: str) -> None:
-        self._session.save_project_as(path)
+        self._session.save_project_as(path, run_io=self.file_tasks.run)
         self._emit_state()
 
     def add_inv(self, name: str) -> None:
@@ -169,9 +222,22 @@ class AppViewModel(QObject):
         self._push_project()
 
     def import_ai_statistics_payload(self, payload: Mapping[str, Any]) -> None:
-        pre = self.project.to_dict()
-        import_agent4_payload_to_project(self.project, payload)
-        self._session.commit(pre, "version.import_ai_statistics")
+        # The gateway owns the project commit; ProjectSession.commit() marks
+        # and publishes the revision, and import_agent4_payload_to_project is
+        # no longer called here.
+        result = self.gateway.execute(
+            ImportToProject(payload=dict(payload)),
+            CommandContext(
+                principal=Principal(kind="user", id="gui"),
+            ),
+        )
+        if not result.ok:
+            message = (
+                result.error.message
+                if result.error is not None
+                else "AI statistics import failed"
+            )
+            raise RuntimeError(message)
         self._push_project()
         self._emit_state()
 
@@ -200,6 +266,7 @@ class AppViewModel(QObject):
             self.version_manager,
             result,
         )
+        self._session.mark_changed()
         self._push_project()
 
     def generate_products(
@@ -264,7 +331,9 @@ class AppViewModel(QObject):
         )
 
     def on_tab_changed(self, index: int) -> None:
-        self._tab_coordinator.refresh_tab(index)
+        self._tab_coordinator.refresh_tab(
+            index, (self._session.revision, self.version_manager.current_id)
+        )
 
     def refresh_all_tabs(self) -> None:
         """Refresh all tabs after a merge operation."""
@@ -279,6 +348,7 @@ class AppViewModel(QObject):
 
     def refresh_window_state(self) -> None:
         """Rebuild translated window state without changing the project."""
+        self._tab_coordinator.invalidate_tab_refreshes()
         self._emit_state()
 
     def build_recovery_payload(self) -> dict[str, Any]:
@@ -287,9 +357,26 @@ class AppViewModel(QObject):
     def _push_project(self) -> None:
         self._tab_coordinator.synchronize(self.project, self.version_manager)
 
+    def _on_count_project_edited(self) -> None:
+        """Record and publish an edit made in the Count tab.
+
+        CountTabViewModel mutates the shared Project directly, so this is the
+        point that must tell the owning ProjectSession that content changed.
+        ProjectSession.mark_changed() bumps its revision and publishes the
+        workspace event through the existing on_change hook.
+        """
+        self._session.mark_changed()
+        self._emit_state()
+
     def _on_project_edited(self) -> None:
-        """Keep voltage diagnostics synchronized with edits made in any tab."""
+        """Keep voltage diagnostics and the workspace revision synchronized.
+
+        Only the non-Count tabs call this.  bump_project() delegates to
+        ProjectSession.mark_changed(), which publishes the single "project"
+        workspace event.
+        """
         self.count_tab.project_changed()
+        self.workspace.bump_project()
         self._emit_state()
 
     def _emit_state(self) -> None:

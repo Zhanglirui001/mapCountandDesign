@@ -37,8 +37,8 @@ class AssembledProduct:
     preset_remarks: str = ""
 
     # ---- LYNX 对应关系表专用字段 ----
-    box_position: float = 0.0
-    cluster_length_ft: float = 0.0
+    special_row: float = 0.0
+    total_cab_length_ft: float = 0.0
     buffer_length_ft: float = 0.0
     first_slot_length_ft: float = 0.0
     external_main_line_total_ft: float = 0.0
@@ -74,8 +74,8 @@ class AssembledProduct:
             "crossed_presets": self.crossed_presets,
             "preset_remarks": self.preset_remarks,
             # LYNX 对应关系表专用字段
-            "box_position": self.box_position,
-            "cluster_length_ft": self.cluster_length_ft,
+            "special_row": self.special_row,
+            "total_cab_length_ft": self.total_cab_length_ft,
             "buffer_length_ft": self.buffer_length_ft,
             "first_slot_length_ft": self.first_slot_length_ft,
             "external_main_line_total_ft": self.external_main_line_total_ft,
@@ -87,6 +87,9 @@ class AssembledProduct:
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> AssembledProduct:
+        data = dict(data)
+        data.setdefault("special_row", data.get("box_position", 0.0))
+        data.setdefault("total_cab_length_ft", data.get("cluster_length_ft", 0.0))
         return cls(
             code=str(data.get("code", "")),
             polarity=str(data.get("polarity", "")),
@@ -112,8 +115,8 @@ class AssembledProduct:
             crossed_presets=str(data.get("crossed_presets", "")),
             preset_remarks=str(data.get("preset_remarks", "")),
             # LYNX 对应关系表专用字段
-            box_position=float(data.get("box_position", 0.0)),
-            cluster_length_ft=float(data.get("cluster_length_ft", 0.0)),
+            special_row=float(data.get("special_row", 0.0)),
+            total_cab_length_ft=float(data.get("total_cab_length_ft", 0.0)),
             buffer_length_ft=float(data.get("buffer_length_ft", 0.0)),
             first_slot_length_ft=float(data.get("first_slot_length_ft", 0.0)),
             external_main_line_total_ft=float(data.get("external_main_line_total_ft", 0.0)),

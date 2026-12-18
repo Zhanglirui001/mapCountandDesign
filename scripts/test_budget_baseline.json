@@ -1,0 +1,28 @@
+{
+ "fast": {
+  "threshold_seconds": 5,
+  "total_seconds": 45,
+  "total_slack": 1.2,
+  "allowed": [
+   "test_data_fill.py::test_build_fake_inv_deep_copies_and_materializes_inheritance"
+  ],
+  "must_pass": [
+   "test_suite_structure.py"
+  ],
+  "note": "Calibrated on the GitLab runner (XFFA0400035), which is roughly 1.5-2x slower than a warm developer machine: the fast tier summed 41.9s there with a 4.9s worst case. A local run is ~33s. Raise these only with a measurement; the point is to catch a test that is slow everywhere, not to police machine speed."
+ },
+ "structure": {
+  "unmarked_modules": [],
+  "blocking_allowed": [],
+  "expected_slow": [
+   "test_agent3_process_cancellation.py",
+   "test_ai_statistics_agent1.py",
+   "test_ai_statistics_parallel_pipeline.py",
+   "test_ai_statistics_tab.py",
+   "test_cab_rendering.py",
+   "test_codex_integration.py",
+   "test_recognition_queue.py"
+  ],
+  "note": "unmarked_modules is empty: every test module declares a tier. Any new file must add a pytestmark of its own."
+ }
+}

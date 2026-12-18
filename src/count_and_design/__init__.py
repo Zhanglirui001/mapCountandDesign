@@ -1,6 +1,6 @@
 """Count and Design package."""
 
-__version__ = "1.7.10"
+__version__ = "1.1.0"
 
 from .models import (
     Inv,

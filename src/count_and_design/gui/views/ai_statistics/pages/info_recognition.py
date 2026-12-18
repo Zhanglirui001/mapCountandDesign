@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 import re
 from dataclasses import dataclass, replace
 
-from PySide6.QtCore import QEvent, Qt, Signal
-from PySide6.QtGui import QFont, QPainter, QPen, QPixmap
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFrame, QHeaderView,
-    QHBoxLayout, QLabel, QMessageBox, QScrollArea, QSizePolicy, QPushButton,
+    QGraphicsItem, QGraphicsRectItem, QGraphicsSimpleTextItem,
+    QHBoxLayout, QLabel, QMessageBox, QScrollArea, QPushButton,
     QInputDialog,
     QSplitter,
     QTableWidget,
@@ -24,8 +26,11 @@ from .....application.ai_statistics import (
     OverallSiteExtraction,
     TrackerOcrFields,
 )
+from .....application.ai_statistics.counts import Count, format_count, parse_count, sum_counts
+from .....application.ai_statistics.info_recognition.overall_site import TRACKER_PARAMETER_METADATA
 from .....i18n import tr
-from ..widgets import WorkflowStagePage, empty_panel
+from ...widgets import disable_combo_scroll
+from ..widgets import PageImagePreview, WorkflowStagePage, empty_panel
 from .orientation_options import (
     PANEL_ORIENTATION_OPTIONS,
     panel_orientation_text,
@@ -33,6 +38,12 @@ from .orientation_options import (
 
 
 _LAST_VALID_COUNT_ROLE = Qt.ItemDataRole.UserRole
+_TRACKER_PARAMETER_KEYS = tuple(TRACKER_PARAMETER_METADATA)
+
+
+def _tracker_count_row(table: QTableWidget) -> int:
+    """Tracker totals precede the non-additive engineering parameter rows."""
+    return table.rowCount() - len(_TRACKER_PARAMETER_KEYS) - 1
 
 _TABLE_OVERLAY_COLORS = {
     "tracker_table": "#a855f7",
@@ -49,10 +60,9 @@ class _TableBBoxOverlay:
     speculative: bool = False
 
 
-def _table_bbox_overlays_from_result(
-    result: OverallSiteExtraction,
+def _table_bbox_overlays_from_metadata(
+    raw: Mapping[str, object],
 ) -> tuple[_TableBBoxOverlay, ...]:
-    raw = result.raw
     bboxes = raw.get("table_bboxes")
     if not isinstance(bboxes, list):
         return ()
@@ -82,188 +92,44 @@ def _table_bbox_overlays_from_result(
     return tuple(overlays)
 
 
-class _PageImageScrollArea(QScrollArea):
-    """Show one drawing at native preview size or fitted to the viewport."""
+class _OverallPagePreview(PageImagePreview):
+    """Drawing preview with OCR table bounds in page coordinates."""
 
-    def __init__(self, pixmap: QPixmap, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._source_pixmap = pixmap
-        self._table_overlays: tuple[_TableBBoxOverlay, ...] = ()
-        self._fit_to_page = False
-        self._pan_origin = None
-        self._pan_values = (0, 0)
-        self._scale = min(
-            1.0,
-            1100 / max(1, pixmap.width()),
-            1400 / max(1, pixmap.height()),
-        )
-        self.image_label = QLabel()
-        self.image_label.setObjectName("overallPageImage")
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setWidget(self.image_label)
-        self.setFrameShape(QFrame.Shape.NoFrame)
-        self.viewport().installEventFilter(self)
-        self.image_label.installEventFilter(self)
-        self.set_fit_to_page(False)
+    def __init__(self, pixmap: QPixmap) -> None:
+        super().__init__(pixmap)
+        self._overlays: tuple[_TableBBoxOverlay, ...] = ()
+        self._overlay_items: list[QGraphicsRectItem] = []
 
-    @property
-    def fit_to_page(self) -> bool:
-        return self._fit_to_page
-
-    @property
-    def scale_factor(self) -> float:
-        return self._scale
-
-    def set_fit_to_page(self, enabled: bool) -> None:
-        self._fit_to_page = enabled
-        policy = (Qt.ScrollBarPolicy.ScrollBarAlwaysOff if enabled
-                  else Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.setHorizontalScrollBarPolicy(policy)
-        self.setVerticalScrollBarPolicy(policy)
-        self.setWidgetResizable(enabled)
-        self.viewport().setCursor(
-            Qt.CursorShape.ArrowCursor
-            if enabled
-            else Qt.CursorShape.OpenHandCursor
-        )
-        self._refresh_pixmap()
-
-    def zoom(self, factor: float) -> None:
-        if self._fit_to_page:
-            self.set_fit_to_page(False)
-        self._scale = max(0.1, min(8.0, self._scale * factor))
-        self._refresh_pixmap()
-
-    def zoom_at(self, factor: float, position) -> None:
-        """Zoom while keeping the drawing point under the cursor stable."""
-        old_scale = self._scale
-        old_x = self.horizontalScrollBar().value()
-        old_y = self.verticalScrollBar().value()
-        self.zoom(factor)
-        applied = self._scale / max(0.001, old_scale)
-        self.horizontalScrollBar().setValue(
-            int((old_x + position.x()) * applied - position.x())
-        )
-        self.verticalScrollBar().setValue(
-            int((old_y + position.y()) * applied - position.y())
-        )
-
-    def actual_size(self) -> None:
-        self.set_fit_to_page(False)
-        self._scale = 1.0
-        self._refresh_pixmap()
-
-    def set_table_overlays(
-        self,
-        overlays: Sequence[_TableBBoxOverlay],
-    ) -> None:
-        self._table_overlays = tuple(overlays)
-        self._refresh_pixmap()
-
-    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt API
-        if event.type() == QEvent.Type.Wheel:
-            point = event.position().toPoint()
-            if watched is self.image_label:
-                point = self.image_label.mapTo(self.viewport(), point)
-            self.zoom_at(
-                1.2 if event.angleDelta().y() > 0 else 1 / 1.2,
-                point,
-            )
-            event.accept()
-            return True
-        if (
-            event.type() == QEvent.Type.MouseButtonPress
-            and event.button() == Qt.MouseButton.LeftButton
-            and not self._fit_to_page
-        ):
-            self._pan_origin = event.globalPosition().toPoint()
-            self._pan_values = (
-                self.horizontalScrollBar().value(),
-                self.verticalScrollBar().value(),
-            )
-            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
-            event.accept()
-            return True
-        if (
-            event.type() == QEvent.Type.MouseMove
-            and self._pan_origin is not None
-        ):
-            delta = event.globalPosition().toPoint() - self._pan_origin
-            self.horizontalScrollBar().setValue(self._pan_values[0] - delta.x())
-            self.verticalScrollBar().setValue(self._pan_values[1] - delta.y())
-            event.accept()
-            return True
-        if (
-            event.type() == QEvent.Type.MouseButtonRelease
-            and self._pan_origin is not None
-        ):
-            self._pan_origin = None
-            self.viewport().setCursor(Qt.CursorShape.OpenHandCursor)
-            event.accept()
-            return True
-        return super().eventFilter(watched, event)
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt API
-        super().resizeEvent(event)
-        if self._fit_to_page:
-            self._refresh_pixmap()
-
-    def _refresh_pixmap(self) -> None:
-        if self._source_pixmap.isNull():
+    def set_table_overlays(self, overlays: tuple[_TableBBoxOverlay, ...]) -> None:
+        if self._overlays == overlays:
             return
-        if self._fit_to_page:
-            target = self.viewport().size()
-            target.setWidth(max(1, target.width() - 20))
-            target.setHeight(max(1, target.height() - 20))
-            pixmap = self._source_pixmap.scaled(
-                target, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self._scale = pixmap.width() / max(1, self._source_pixmap.width())
-            self.image_label.setMinimumSize(1, 1)
-        else:
-            size = self._source_pixmap.size() * self._scale
-            pixmap = self._source_pixmap.scaled(
-                size, Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
-            self.image_label.resize(pixmap.size())
-        if self._table_overlays:
-            pixmap = self._draw_table_overlays(pixmap)
-        self.image_label.setPixmap(pixmap)
+        self._overlays = overlays
+        for item in self._overlay_items:
+            self._scene.removeItem(item)
+        self._overlay_items.clear()
 
-    def _draw_table_overlays(self, pixmap: QPixmap) -> QPixmap:
-        if pixmap.isNull() or not self._table_overlays:
-            return pixmap
-        annotated = QPixmap(pixmap)
-        painter = QPainter(annotated)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        scale = self._scale
-        for overlay in self._table_overlays:
+        for overlay in overlays:
             x1, y1, x2, y2 = overlay.bbox
-            rect_x = int(round(x1 * scale))
-            rect_y = int(round(y1 * scale))
-            rect_w = max(1, int(round((x2 - x1) * scale)))
-            rect_h = max(1, int(round((y2 - y1) * scale)))
             color_key = overlay.label.strip().casefold()
-            color = _TABLE_OVERLAY_COLORS.get(color_key, "#38bdf8")
+            color = QColor(_TABLE_OVERLAY_COLORS.get(color_key, "#38bdf8"))
             pen = QPen(color)
-            pen.setWidth(max(2, int(round(3 * scale))))
+            pen.setWidth(2)
+            pen.setCosmetic(True)
             if overlay.speculative:
                 pen.setStyle(Qt.PenStyle.DashLine)
-            painter.setPen(pen)
-            painter.drawRect(rect_x, rect_y, rect_w, rect_h)
-            label_text = overlay.label.replace("_", " ")
-            font = painter.font()
-            font.setPixelSize(max(10, int(round(12 * scale))))
+            rect = self._scene.addRect(0, 0, x2 - x1, y2 - y1, pen)
+            rect.setPos(x1, y1)
+            rect.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            label = QGraphicsSimpleTextItem(overlay.label.replace("_", " "), rect)
+            label.setBrush(QBrush(color))
+            font = label.font()
+            font.setPixelSize(12)
             font.setBold(True)
-            painter.setFont(font)
-            painter.setPen(QPen(color))
-            painter.drawText(rect_x + 4, rect_y + font.pixelSize() + 2, label_text)
-        painter.end()
-        return annotated
+            label.setFont(font)
+            label.setPos(4, 2)
+            label.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations)
+            label.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            self._overlay_items.append(rect)
 
 
 class _RecognitionResultsPane(QScrollArea):
@@ -323,7 +189,7 @@ class _TrackerReviewTable(QTableWidget):
         self._editing = False
         self._laying_out_columns = False
         self._column_insert_index = max(1, columns - 1)
-        self._row_insert_index = max(2, rows - 1)
+        self._row_insert_index = max(2, _tracker_count_row(self))
         self._delete_column_index = -1
         self._delete_row_index = -1
         self.add_column_button = QPushButton("+", self)
@@ -416,8 +282,12 @@ class _TrackerReviewTable(QTableWidget):
                 if needs_scroll
                 else 0
             )
+            for row in range(_tracker_count_row(self) + 1, self.rowCount()):
+                self.resizeRowToContents(row)
+                self.setRowHeight(row, max(28, self.rowHeight(row)))
             self.setFixedHeight(
-                30 + 28 * self.rowCount() + 2 + scrollbar_height
+                30 + sum(self.rowHeight(row) for row in range(self.rowCount()))
+                + 2 + scrollbar_height
             )
         finally:
             self._laying_out_columns = False
@@ -425,7 +295,7 @@ class _TrackerReviewTable(QTableWidget):
     def set_review_editing(self, editing: bool) -> None:
         self._editing = editing
         self._column_insert_index = max(1, self.columnCount() - 1)
-        self._row_insert_index = max(2, self.rowCount() - 1)
+        self._row_insert_index = max(2, _tracker_count_row(self))
         self.add_column_button.hide()
         self.add_row_button.hide()
         self.delete_column_button.hide()
@@ -510,7 +380,7 @@ class _TrackerReviewTable(QTableWidget):
 
     def _show_row_controls(self, y: int) -> None:
         hovered_row = self.rowAt(y)
-        last_row = self.rowCount() - 1
+        last_row = _tracker_count_row(self)
         if 2 <= hovered_row < last_row:
             self._delete_row_index = hovered_row
             self.delete_row_button.setFixedSize(22, 22)
@@ -530,7 +400,7 @@ class _TrackerReviewTable(QTableWidget):
             self.delete_row_button.hide()
 
         nearest: tuple[int, int] | None = None
-        for row in range(self.rowCount()):
+        for row in range(last_row):
             rect = self.visualRect(self.model().index(row, 0))
             distance = abs(y - rect.bottom())
             if distance <= 8 and (nearest is None or distance < nearest[0]):
@@ -559,8 +429,8 @@ class _TrackerReviewTable(QTableWidget):
 def _agent4_cell(value: object) -> str:
     if isinstance(value, dict):
         return "---"
-    if isinstance(value, int):
-        return f"{value:,}"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return format_count(value)
     text = str(value).strip() if value is not None else ""
     return text or "---"
 
@@ -570,19 +440,20 @@ def _editable_text(value: str) -> str | None:
     return text or None
 
 
-def _editable_count(value: str) -> int | None:
-    text = value.strip().replace(",", "")
-    return int(text) if text.isdigit() else None
+def _editable_count(value: str) -> Count | None:
+    return parse_count(value)
 
 
 def _invalid_count_kind(value: str) -> str | None:
     """Return the specifically rejected numeric form, if present."""
 
-    text = value.strip().replace(",", "")
-    if re.fullmatch(r"-(?:\d+(?:\.\d*)?|\.\d+)", text):
+    text = value.strip()
+    if text.startswith("-") and parse_count(text[1:]) is not None:
         return "negative"
-    if re.fullmatch(r"\+?(?:\d+\.\d*|\.\d+)", text):
-        return "decimal"
+    if text.casefold() in {"", "-", "--", "---", "—", "–", "/", "n/a", "na"}:
+        return None
+    if parse_count(text) is None:
+        return "invalid"
     return None
 
 
@@ -749,6 +620,8 @@ class InfoRecognitionPage(WorkflowStagePage):
     """Display overall pages and review Agent2's structured extraction."""
 
     review_requirement_changed = Signal()
+    review_saved = Signal(object, bool)
+    orientation_changed = Signal(object)
 
     ORIENTATION_OPTIONS = PANEL_ORIENTATION_OPTIONS
 
@@ -761,42 +634,11 @@ class InfoRecognitionPage(WorkflowStagePage):
         splitter.setObjectName("infoRecognitionSplitter")
         splitter.setChildrenCollapsible(False)
 
-        preview, self.preview_title, self.preview_meta, self.preview_hint = empty_panel()
+        preview, self.preview_title, _, self.preview_hint = empty_panel()
         self.preview_tabs = QTabWidget()
         self.preview_tabs.setObjectName("overallPageTabs")
         self.preview_tabs.setDocumentMode(True)
         self.preview_tabs.hide()
-        self.preview_toolbar = QWidget()
-        self.preview_toolbar.setObjectName("previewZoomToolbar")
-        zoom_layout = QHBoxLayout(self.preview_toolbar)
-        zoom_layout.setContentsMargins(8, 5, 8, 5)
-        zoom_layout.setSpacing(5)
-        zoom_layout.addStretch()
-        self.zoom_out_button = QPushButton("−")
-        self.zoom_out_button.setObjectName("previewZoomButton")
-        self.fit_button = QPushButton(
-            tr("ai_statistics.preview_fit", "Fit to Window")
-        )
-        self.fit_button.setObjectName("previewFitButton")
-        self.actual_size_button = QPushButton(
-            tr("ai_statistics.preview_actual", "Actual Size")
-        )
-        self.actual_size_button.setObjectName("previewActualButton")
-        self.zoom_in_button = QPushButton("+")
-        self.zoom_in_button.setObjectName("previewZoomButton")
-        for button in (
-            self.zoom_out_button,
-            self.fit_button,
-            self.actual_size_button,
-            self.zoom_in_button,
-        ):
-            zoom_layout.addWidget(button)
-        self.zoom_out_button.clicked.connect(lambda: self._zoom_current(1 / 1.2))
-        self.zoom_in_button.clicked.connect(lambda: self._zoom_current(1.2))
-        self.fit_button.clicked.connect(self._fit_current)
-        self.actual_size_button.clicked.connect(self._actual_size_current)
-        self.preview_toolbar.hide()
-        preview.layout().addWidget(self.preview_toolbar)
         preview.layout().addWidget(self.preview_tabs, 1)
 
         review, self.review_title, self.review_meta, self.review_hint = empty_panel()
@@ -812,7 +654,7 @@ class InfoRecognitionPage(WorkflowStagePage):
         self.orientation_help.setObjectName("agent2OrientationHelp")
         self.orientation_help.setWordWrap(True)
         orientation_layout.addWidget(self.orientation_help)
-        self.orientation_combo = QComboBox()
+        self.orientation_combo = disable_combo_scroll(QComboBox())
         self.orientation_combo.setObjectName("agent2OrientationCombo")
         self.orientation_combo.setMaxVisibleItems(
             len(self.ORIENTATION_OPTIONS) + 1
@@ -822,6 +664,9 @@ class InfoRecognitionPage(WorkflowStagePage):
             self.orientation_combo.addItem(panel_orientation_text(code), code)
         self.orientation_combo.currentIndexChanged.connect(
             lambda _index: self.review_requirement_changed.emit()
+        )
+        self.orientation_combo.currentIndexChanged.connect(
+            lambda _index: self.orientation_changed.emit(self.selected_orientation)
         )
         orientation_layout.addWidget(self.orientation_combo)
         # Keep this directly below the panel header. The stretchable empty
@@ -834,6 +679,7 @@ class InfoRecognitionPage(WorkflowStagePage):
         review.layout().addWidget(self.result_tree, 1)
 
         self._source_results: tuple[OverallSiteExtraction, ...] = ()
+        self._display_results: tuple[OverallSiteExtraction, ...] = ()
         self._tracker_table: QTableWidget | None = None
         self._module_locations: list[tuple[int, int]] = []
         self._tracker_types: list[str] = []
@@ -849,9 +695,11 @@ class InfoRecognitionPage(WorkflowStagePage):
         self._tracker_save_button: QPushButton | None = None
         self._tracker_cancel_button: QPushButton | None = None
         self._inv_tables: list[QTableWidget | None] = []
-        self._preview_signature: tuple[tuple[int, int, int], ...] = ()
+        self._preview_images: dict[int, bytes] = {}
         self._preview_page_numbers: list[int] = []
         self._page_bbox_overlays: dict[int, tuple[_TableBBoxOverlay, ...]] = {}
+        self._preview_loading = False
+        self._preview_unavailable = False
         self._review_status = "waiting"
         self._review_running = False
 
@@ -864,38 +712,50 @@ class InfoRecognitionPage(WorkflowStagePage):
         self.append_confirm_footer(root)
         self.retranslate()
 
-    def show_results(self, page_images: Mapping[int, bytes],
+    def show_results(self, page_images: Mapping[int, bytes] | None,
                      results: Sequence[OverallSiteExtraction], *,
                      running: bool = False, status: str = "waiting",
-                     orientation: str | None = None) -> None:
+                     orientation: str | None = "",
+                     preview_loading: bool = False,
+                     preview_unavailable: bool = False) -> None:
         self._review_status = status
         self._review_running = running
-        self._show_page_images(page_images)
+        if page_images is not None:
+            self._preview_loading = preview_loading
+            self._preview_unavailable = preview_unavailable
+            self._update_preview_hint()
+            self._show_page_images(page_images)
+        overlays = self._build_page_bbox_overlay_map(results)
+        if overlays != self._page_bbox_overlays:
+            self._page_bbox_overlays = overlays
+            self._sync_preview_overlays()
         self.review_meta.setText(_localized_status(status))
-        if orientation:
+        # An omitted direction preserves the editor. An explicit None clears it.
+        if orientation != "":
             index = self.orientation_combo.findData(orientation)
             if index >= 0:
-                self.orientation_combo.setCurrentIndex(index)
+                with QSignalBlocker(self.orientation_combo):
+                    self.orientation_combo.setCurrentIndex(index)
         if running:
             self.review_hint.setText(tr("ai_statistics.info_recognition.running",
                                         "MinerU table location and Claude vision are running…"))
             self.review_hint.show()
             self.result_tree.hide()
         elif results:
-            result_tuple = tuple(
-                sorted(
-                    results,
-                    key=lambda result: (
-                        not bool(result.inv_list),
-                        result.page_number,
-                    ),
-                )
-            )
-            if result_tuple != self._source_results:
-                self._show_extractions(result_tuple)
+            # A local INV edit can change the sort order while its editor is open.
+            if sorted(results, key=lambda result: result.page_number) != sorted(
+                self._display_results, key=lambda result: result.page_number,
+            ):
+                self._show_extractions(sorted(
+                    results, key=lambda result: (not result.inv_list, result.page_number),
+                ))
+            self.review_hint.hide()
+            self.result_tree.show()
         else:
             self.result_tree.clear()
             self.result_tree.hide()
+            self._display_results = ()
+            self._source_results = ()
             key = ("ai_statistics.info_recognition.failed" if status == "failed"
                    else "ai_statistics.info_recognition.empty_review")
             fallback = ("Recognition failed. Use Run AI Model to retry." if status == "failed"
@@ -907,13 +767,17 @@ class InfoRecognitionPage(WorkflowStagePage):
         self._review_status = "waiting"
         self._review_running = False
         self._clear_page_images()
+        self._page_bbox_overlays = {}
+        self._preview_loading = False
+        self._preview_unavailable = False
+        self._update_preview_hint()
         self.preview_tabs.hide()
-        self.preview_toolbar.hide()
         self.preview_hint.show()
         self.result_tree.clear()
         self.result_tree.hide()
         self.review_hint.show()
         self._source_results = ()
+        self._display_results = ()
         self._tracker_table = None
         self._module_locations = []
         self._tracker_types = []
@@ -929,7 +793,8 @@ class InfoRecognitionPage(WorkflowStagePage):
         self._tracker_save_button = None
         self._tracker_cancel_button = None
         self._inv_tables = []
-        self.orientation_combo.setCurrentIndex(0)
+        with QSignalBlocker(self.orientation_combo):
+            self.orientation_combo.setCurrentIndex(0)
 
     @property
     def selected_orientation(self) -> str | None:
@@ -940,58 +805,68 @@ class InfoRecognitionPage(WorkflowStagePage):
     def review_ready(self) -> bool:
         return bool(self._source_results and self.selected_orientation)
 
-    def _show_page_images(self, page_images: Mapping[int, bytes]) -> None:
-        signature = tuple(
-            (
-                page_number,
-                len(page_images[page_number]),
-                id(page_images[page_number]),
+    def _update_preview_hint(self) -> None:
+        if self._preview_loading:
+            hint = tr("ai_statistics.info_recognition.loading_preview", "Loading drawing preview…")
+        elif self._preview_unavailable:
+            hint = tr("ai_statistics.thumbnail_failed", "Preview unavailable")
+        else:
+            hint = tr(
+                "ai_statistics.info_recognition.empty_preview",
+                "Classification results will select the layout page.",
             )
-            for page_number in sorted(page_images)
-        )
-        if signature == self._preview_signature:
+        self.preview_hint.setText(hint)
+
+    def _show_page_images(self, page_images: Mapping[int, bytes]) -> None:
+        if len(page_images) == len(self._preview_images) and all(
+            self._preview_images.get(number) is image for number, image in page_images.items()
+        ):
             return
 
-        self._clear_page_images()
-        page_areas = []
-        for page_number in sorted(page_images):
-            pixmap = QPixmap()
-            if not pixmap.loadFromData(page_images[page_number], "PNG"):
+        current_index = self.preview_tabs.currentIndex()
+        current_page = self._preview_page_numbers[current_index] if current_index >= 0 else None
+        for index in reversed(range(len(self._preview_page_numbers))):
+            number = self._preview_page_numbers[index]
+            if page_images.get(number) is self._preview_images[number]:
                 continue
-            scroll = _PageImageScrollArea(pixmap)
-            page_areas.append(scroll)
-            self._preview_page_numbers.append(page_number)
-            self.preview_tabs.addTab(
-                scroll,
+            self._remove_page_image(index)
+        for page_number, image in sorted(page_images.items()):
+            if page_number in self._preview_images:
+                continue
+            pixmap = QPixmap()
+            if not pixmap.loadFromData(image, "PNG"):
+                continue
+            canvas = _OverallPagePreview(pixmap)
+            self._preview_images[page_number] = image
+            index = bisect_left(self._preview_page_numbers, page_number)
+            self._preview_page_numbers.insert(index, page_number)
+            self.preview_tabs.insertTab(
+                index,
+                canvas,
                 tr("ai_statistics.page_number", "Page {number}").format(
                     number=page_number
                 ),
             )
-        self._preview_signature = signature
+        if current_page in self._preview_images:
+            self.preview_tabs.setCurrentIndex(self._preview_page_numbers.index(current_page))
         has_pages = self.preview_tabs.count() > 0
-        single_page = self.preview_tabs.count() == 1
-        self.preview_tabs.tabBar().setVisible(not single_page)
-        for page_area in page_areas:
-            page_area.set_fit_to_page(single_page)
+        self.preview_tabs.tabBar().setVisible(self.preview_tabs.count() > 1)
         self.preview_tabs.setVisible(has_pages)
-        self.preview_toolbar.setVisible(has_pages)
         self.preview_hint.setVisible(not has_pages)
-        if has_pages:
-            self.preview_meta.setText(tr("ai_statistics.fit_page", "Fit to page"))
         self._sync_preview_overlays()
 
     def _clear_page_images(self) -> None:
         """Destroy removed tab pages so their native QPixmaps are released."""
 
         while self.preview_tabs.count():
-            widget = self.preview_tabs.widget(0)
-            self.preview_tabs.removeTab(0)
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
-        self._preview_signature = ()
-        self._preview_page_numbers = []
-        self._page_bbox_overlays = {}
+            self._remove_page_image(self.preview_tabs.count() - 1)
+
+    def _remove_page_image(self, index: int) -> None:
+        del self._preview_images[self._preview_page_numbers.pop(index)]
+        widget = self.preview_tabs.widget(index)
+        self.preview_tabs.removeTab(index)
+        widget.setParent(None)
+        widget.deleteLater()
 
     def _build_page_bbox_overlay_map(
         self,
@@ -999,45 +874,27 @@ class InfoRecognitionPage(WorkflowStagePage):
     ) -> dict[int, tuple[_TableBBoxOverlay, ...]]:
         overlays: dict[int, tuple[_TableBBoxOverlay, ...]] = {}
         for result in results:
-            page_overlays = _table_bbox_overlays_from_result(result)
-            page_numbers = result.raw.get("consolidated_page_numbers")
-            if isinstance(page_numbers, (list, tuple)):
-                for page_number in page_numbers:
+            page_metadata = result.raw.get("table_overlays_by_page")
+            if isinstance(page_metadata, Mapping):
+                for page_number, raw in page_metadata.items():
+                    if not isinstance(raw, Mapping):
+                        continue
                     try:
-                        overlays[int(page_number)] = page_overlays
+                        overlays[int(page_number)] = _table_bbox_overlays_from_metadata(raw)
                     except (TypeError, ValueError):
                         continue
             else:
-                overlays[result.page_number] = page_overlays
+                overlays[result.page_number] = _table_bbox_overlays_from_metadata(result.raw)
         return overlays
 
     def _sync_preview_overlays(self) -> None:
         for index, page_number in enumerate(self._preview_page_numbers):
             widget = self.preview_tabs.widget(index)
-            if not isinstance(widget, _PageImageScrollArea):
+            if not isinstance(widget, _OverallPagePreview):
                 continue
             widget.set_table_overlays(
                 self._page_bbox_overlays.get(page_number, ())
             )
-
-    def _current_page_area(self) -> _PageImageScrollArea | None:
-        widget = self.preview_tabs.currentWidget()
-        return widget if isinstance(widget, _PageImageScrollArea) else None
-
-    def _zoom_current(self, factor: float) -> None:
-        page_area = self._current_page_area()
-        if page_area is not None:
-            page_area.zoom(factor)
-
-    def _fit_current(self) -> None:
-        page_area = self._current_page_area()
-        if page_area is not None:
-            page_area.set_fit_to_page(True)
-
-    def _actual_size_current(self) -> None:
-        page_area = self._current_page_area()
-        if page_area is not None:
-            page_area.actual_size()
 
     def _make_card(self, number: int, title: str, badge: str | None = None):
         card = QFrame()
@@ -1137,16 +994,29 @@ class InfoRecognitionPage(WorkflowStagePage):
                     "---",
                 )
             )
+            for key in _TRACKER_PARAMETER_KEYS:
+                fields = [getattr(tracker, key) for tracker in trackers]
+                rows.append((
+                    next((field.label for field in fields if field.value and field.label),
+                         TRACKER_PARAMETER_METADATA[key][0]),
+                    *(_agent4_cell(field.value) for field in fields),
+                    "/",
+                ))
             table = _result_table(
                 headers,
                 rows,
                 object_name="trackerOcrTable",
-                total_row=True,
+                total_row=False,
                 editable=False,
                 contextual_insert=True,
             )
             assert isinstance(table, _TrackerReviewTable)
             self._tracker_table = table
+            for offset, key in enumerate(_TRACKER_PARAMETER_KEYS, _tracker_count_row(table) + 1):
+                for column, tracker in enumerate(trackers, 1):
+                    field = getattr(tracker, key)
+                    table.item(offset, column).setToolTip(
+                        "\n".join(text for text in (field.label, field.source) if text))
             table.itemChanged.connect(self._on_tracker_item_changed)
             table.add_row_requested.connect(self._add_tracker_row)
             table.add_column_requested.connect(self._add_tracker_column)
@@ -1215,31 +1085,35 @@ class InfoRecognitionPage(WorkflowStagePage):
         )
         if isinstance(table, _TrackerReviewTable):
             table.set_review_editing(editing)
-        last_row = table.rowCount() - 1
+        last_row = _tracker_count_row(table)
         last_column = table.columnCount() - 1
-        for row in range(table.rowCount()):
-            for column in range(table.columnCount()):
-                item = table.item(row, column)
-                if item is None:
-                    continue
-                can_edit = editing and (
-                    (row < 2 and 0 < column < last_column)
-                    or (2 <= row < last_row and column < last_column)
-                )
-                flags = item.flags()
-                item.setFlags(
-                    flags | Qt.ItemFlag.ItemIsEditable
-                    if can_edit
-                    else flags & ~Qt.ItemFlag.ItemIsEditable
-                )
-                if column == 0 or row == last_row:
-                    font = QFont(item.font())
-                    font.setBold(True)
-                    item.setFont(font)
-        for row in range(1, last_row):
-            for column in range(1, last_column):
-                item = table.item(row, column)
-                item.setData(_LAST_VALID_COUNT_ROLE, item.text())
+        # Flags and user-role writes emit itemChanged too. They must not
+        # validate or erase OCR values while preparing the review table.
+        with QSignalBlocker(table):
+            for row in range(table.rowCount()):
+                for column in range(table.columnCount()):
+                    item = table.item(row, column)
+                    if item is None:
+                        continue
+                    can_edit = editing and (
+                        (row < 2 and 0 < column < last_column)
+                        or (2 <= row < last_row and column < last_column)
+                        or (row > last_row and 0 < column < last_column)
+                    )
+                    flags = item.flags()
+                    item.setFlags(
+                        flags | Qt.ItemFlag.ItemIsEditable
+                        if can_edit
+                        else flags & ~Qt.ItemFlag.ItemIsEditable
+                    )
+                    if column == 0 or row == last_row:
+                        font = QFont(item.font())
+                        font.setBold(True)
+                        item.setFont(font)
+            for row in range(1, last_row):
+                for column in range(1, last_column):
+                    item = table.item(row, column)
+                    item.setData(_LAST_VALID_COUNT_ROLE, item.text())
         if self._tracker_edit_button is not None:
             self._tracker_edit_button.setVisible(not editing)
         for button in (
@@ -1271,7 +1145,7 @@ class InfoRecognitionPage(WorkflowStagePage):
         table = self._tracker_table
         if table is None or self._tracker_edit_snapshot is None:
             return
-        row = max(2, min(insert_row, table.rowCount() - 1))
+        row = max(2, min(insert_row, _tracker_count_row(table)))
         table.blockSignals(True)
         try:
             table.insertRow(row)
@@ -1298,7 +1172,7 @@ class InfoRecognitionPage(WorkflowStagePage):
         table = self._tracker_table
         if table is None or self._tracker_edit_snapshot is None:
             return
-        if not 2 <= row < table.rowCount() - 1:
+        if not 2 <= row < _tracker_count_row(table):
             return
         table.blockSignals(True)
         try:
@@ -1378,17 +1252,19 @@ class InfoRecognitionPage(WorkflowStagePage):
             if isinstance(table, _TrackerReviewTable):
                 table.apply_responsive_layout()
 
-    def _save_tracker_edit(self) -> None:
+    def prepare_tracker_edit(self) -> tuple[OverallSiteExtraction, ...] | None:
         table = self._tracker_table
         if table is None or self._tracker_edit_snapshot is None:
-            return
+            return None
         table.blockSignals(True)
         try:
-            last_row = table.rowCount() - 1
+            last_row = _tracker_count_row(table)
             last_column = table.columnCount() - 1
-            for row in range(last_row):
+            for row in range(table.rowCount()):
+                if row == last_row:
+                    continue
                 editable_columns = (
-                    range(1, last_column) if row < 2 else range(last_column)
+                    range(1, last_column) if row < 2 or row > last_row else range(last_column)
                 )
                 for column in editable_columns:
                     item = table.item(row, column)
@@ -1405,11 +1281,20 @@ class InfoRecognitionPage(WorkflowStagePage):
         finally:
             table.blockSignals(False)
         self._refresh_tracker_totals(table.item(0, 0))
+        return self.edited_extractions()
+
+    def finish_tracker_edit(self) -> None:
         self._tracker_edit_snapshot = None
         self._tracker_type_snapshot = ()
         self._tracker_header_snapshot = ()
         self._module_location_snapshot = ()
         self._set_tracker_editing(False)
+
+    def _save_tracker_edit(self) -> None:
+        results = self.prepare_tracker_edit()
+        if results is not None:
+            self.finish_tracker_edit()
+            self.review_saved.emit(results, True)
 
     def _cancel_tracker_edit(self) -> None:
         table = self._tracker_table
@@ -1449,9 +1334,11 @@ class InfoRecognitionPage(WorkflowStagePage):
         if table is None:
             return
         is_count_cell = (
-            1 <= item.row() < table.rowCount() - 1
+            1 <= item.row() < _tracker_count_row(table)
             and 1 <= item.column() < table.columnCount() - 1
         )
+        if is_count_cell and item.text() == item.data(_LAST_VALID_COUNT_ROLE):
+            return  # A non-text role changed; the cell's value is unchanged.
         invalid_kind = (
             _invalid_count_kind(item.text()) if is_count_cell else None
         )
@@ -1468,12 +1355,12 @@ class InfoRecognitionPage(WorkflowStagePage):
             message_key = (
                 "ai_statistics.info_recognition.negative_count"
                 if invalid_kind == "negative"
-                else "ai_statistics.info_recognition.decimal_count"
+                else "ai_statistics.info_recognition.invalid_count"
             )
             fallback = (
                 "Negative values are not allowed. Previous value restored."
                 if invalid_kind == "negative"
-                else "Decimals are not allowed. Previous value restored."
+                else "Enter a finite, non-negative integer or decimal. Previous value restored."
             )
             QMessageBox.critical(
                 self,
@@ -1512,6 +1399,9 @@ class InfoRecognitionPage(WorkflowStagePage):
                 )
             )
             self._inv_tables.append(table)
+            table.itemChanged.connect(lambda _item: self.review_saved.emit(
+                self.edited_extractions(include_tracker_edits=False), False,
+            ))
             layout.addWidget(table)
         else:
             self._inv_tables.append(None)
@@ -1534,12 +1424,9 @@ class InfoRecognitionPage(WorkflowStagePage):
 
     def _show_extractions(self, results: Sequence[OverallSiteExtraction]) -> None:
         ordered_results = tuple(results)
-        self._page_bbox_overlays = self._build_page_bbox_overlay_map(
-            ordered_results
-        )
-        self._sync_preview_overlays()
         self.result_tree.clear()
         self._source_results = ordered_results
+        self._display_results = ordered_results
         self._tracker_table = None
         self._tracker_edit_snapshot = None
         self._tracker_type_snapshot = ()
@@ -1572,7 +1459,8 @@ class InfoRecognitionPage(WorkflowStagePage):
                     trackers, [f"Tracker {index}",
                                tracker.module_model.value or "Unknown model", ""])
                 for field in (tracker.module_model, tracker.module_stc_dc_rating_w,
-                              tracker.string_count, tracker.num_str):
+                              tracker.string_count, tracker.num_str,
+                              *(getattr(tracker, key) for key in _TRACKER_PARAMETER_KEYS)):
                     QTreeWidgetItem(tracker_item,
                                     [field.label, field.value or "—", field.source or ""])
                 if tracker.num_str_details:
@@ -1630,7 +1518,7 @@ class InfoRecognitionPage(WorkflowStagePage):
         try:
             module_columns = range(1, table.columnCount() - 1)
             total_column = table.columnCount() - 1
-            tracker_rows = range(2, table.rowCount() - 1)
+            tracker_rows = range(2, _tracker_count_row(table))
             string_counts = [
                 _editable_count(table.item(1, column).text())
                 for column in module_columns
@@ -1639,7 +1527,7 @@ class InfoRecognitionPage(WorkflowStagePage):
                 value for value in string_counts if value is not None
             ]
             table.item(1, total_column).setText(
-                f"{sum(valid_string_counts):,}"
+                format_count(sum_counts(valid_string_counts))
                 if valid_string_counts
                 else "---"
             )
@@ -1652,12 +1540,12 @@ class InfoRecognitionPage(WorkflowStagePage):
                 ]
                 valid_counts = [value for value in counts if value is not None]
                 table.item(row, total_column).setText(
-                    f"{sum(valid_counts):,}" if valid_counts else "---"
+                    format_count(sum_counts(valid_counts)) if valid_counts else "---"
                 )
                 if valid_counts:
-                    grand_total += sum(valid_counts)
+                    grand_total = sum_counts((grand_total, sum_counts(valid_counts)))
                     has_grand_total = True
-            tracker_count_row = table.rowCount() - 1
+            tracker_count_row = _tracker_count_row(table)
             for column in module_columns:
                 counts = [
                     _editable_count(table.item(row, column).text())
@@ -1665,15 +1553,15 @@ class InfoRecognitionPage(WorkflowStagePage):
                 ]
                 valid_counts = [value for value in counts if value is not None]
                 table.item(tracker_count_row, column).setText(
-                    f"{sum(valid_counts):,}" if valid_counts else "---"
+                    format_count(sum_counts(valid_counts)) if valid_counts else "---"
                 )
             table.item(tracker_count_row, total_column).setText(
-                f"{grand_total:,}" if has_grand_total else "---"
+                format_count(grand_total) if has_grand_total else "---"
             )
         finally:
             table.blockSignals(False)
 
-    def edited_extractions(self) -> tuple[OverallSiteExtraction, ...]:
+    def edited_extractions(self, *, include_tracker_edits: bool = True) -> tuple[OverallSiteExtraction, ...]:
         """Rebuild Agent2 results from the editable review widgets."""
 
         if not self._source_results:
@@ -1682,7 +1570,7 @@ class InfoRecognitionPage(WorkflowStagePage):
         trackers_by_result: list[list[TrackerOcrFields]] = [
             [] for _result in self._source_results
         ]
-        if table is not None:
+        if include_tracker_edits and table is not None:
             for column, (result_index, tracker_index) in enumerate(
                 self._module_locations, start=1
             ):
@@ -1754,14 +1642,26 @@ class InfoRecognitionPage(WorkflowStagePage):
                         ),
                     ),
                     num_str_details=tuple(details),
+                    **{
+                        key: replace(
+                            getattr(tracker, key),
+                            value=_editable_text(table.item(
+                                _tracker_count_row(table) + 1 + offset, column).text()),
+                        )
+                        for offset, key in enumerate(_TRACKER_PARAMETER_KEYS)
+                    },
                 )
                 trackers_by_result[result_index].append(edited_tracker)
 
         edited: list[OverallSiteExtraction] = []
         for result_index, result in enumerate(self._source_results):
+            displayed = self._display_results[result_index]
+            tracker_fields = (
+                tuple(trackers_by_result[result_index]) if include_tracker_edits
+                else displayed.tracker_ocr_fields
+            )
             inv_table = self._inv_tables[result_index]
-            invs = result.inv_list
-            inv_rows = result.inv_rows
+            invs = displayed.inv_list
             if inv_table is not None:
                 seen: set[str] = set()
                 edited_invs: list[str] = []
@@ -1774,16 +1674,21 @@ class InfoRecognitionPage(WorkflowStagePage):
                     seen.add(inv)
                     edited_invs.append(inv)
                 invs = tuple(edited_invs)
+            inv_rows, inv_count = displayed.inv_rows, displayed.inv_count
+            if invs != displayed.inv_list:
+                existing_rows = {row.identifier: row for row in result.inv_rows}
                 inv_rows = tuple(
-                    InvOcrRow(identifier=inv) for inv in edited_invs
+                    existing_rows.get(inv, InvOcrRow(identifier=inv))
+                    for inv in invs
                 )
+                inv_count = len(invs)
             edited.append(
                 replace(
                     result,
-                    tracker_ocr_fields=tuple(trackers_by_result[result_index]),
+                    tracker_ocr_fields=tracker_fields,
                     inv_list=invs,
                     inv_rows=inv_rows,
-                    inv_count=len(invs),
+                    inv_count=inv_count,
                 )
             )
         return tuple(edited)
@@ -1798,22 +1703,12 @@ class InfoRecognitionPage(WorkflowStagePage):
             )
         interaction_tip = tr(
             "ai_statistics.preview_interaction_tip",
-            "Mouse wheel to zoom; drag to inspect details",
+            "Use the mouse wheel to zoom and drag with the left button to pan",
         )
-        self.zoom_out_button.setToolTip(interaction_tip)
-        self.zoom_in_button.setToolTip(interaction_tip)
         self.preview_tabs.setToolTip(interaction_tip)
-        self.fit_button.setText(
-            tr("ai_statistics.preview_fit", "Fit to Window")
-        )
-        self.actual_size_button.setText(
-            tr("ai_statistics.preview_actual", "Actual Size")
-        )
         self.preview_title.setText(tr("ai_statistics.info_recognition.preview",
                                       "Overall Layout Page"))
-        self.preview_meta.setText(tr("ai_statistics.fit_page", "Fit to page"))
-        self.preview_hint.setText(tr("ai_statistics.info_recognition.empty_preview",
-                                     "Classification results will select the layout page."))
+        self._update_preview_hint()
         self.review_title.setText(tr("ai_statistics.info_recognition.review",
                                      "Information Recognition"))
         self.orientation_title.setText(

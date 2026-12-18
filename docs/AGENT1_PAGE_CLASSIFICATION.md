@@ -60,13 +60,15 @@ PageClassificationProvider.classify(
    `category_score = max(score_to_average, best_sample_score)`
 
 6. 取分数最高的源类别。如果最高分低于 `min_score`，源类别改为 `unknown`。
-7. 将源类别折叠为前端稳定的三种页面类型：
+7. 将源类别折叠为前端稳定的四种页面类型（按 EOR 选择参考命名空间）：
 
 | 源类别 | 输出 `page_type` |
 | --- | --- |
 | `array_layout` | `Array Layout` |
 | `overall_site_layout` | `Overall Layout` |
-| 其余 31 类或 `unknown` | `Other` |
+| `dc_collection_system_summary`、`summary table` | `Overall Layout` |
+| `REVAMP+single_line_dc`、`EVS+DC SINGLE LINE DIAGRAM`（兼容旧 `typical_dc_wiring`） | `Typical DC Wiring` |
+| 其余类别或 `unknown` | `Other` |
 
 PDFium 本身不是线程安全的，因此单个进程内仍由全局锁保护；Agent1 使用
 4 个 `spawn` 渲染进程，每个进程拥有独立 PDFium 状态和文档实例。渲染结果
@@ -105,7 +107,7 @@ PageClassificationResult
 
 - `len(pages) == page_count`；否则工作流拒绝接收结果。
 - `pages` 按 `page_number` 升序排列。
-- 每页有且只有一个稳定页面类型：`Array Layout`、`Overall Layout` 或 `Other`。
+- 每页有且只有一个稳定页面类型：`Array Layout`、`Overall Layout`、`Typical DC Wiring` 或 `Other`。
 - `thumbnails` 以 1 起始页码为键，供分类复核界面直接显示。
 - `page_images` 以 1 起始页码为键；初始化时不生成高清图，首次访问某页时才
   渲染并缓存保持原始比例、不添加画布白边的高分辨率 PNG。Agent2/Agent3
@@ -326,5 +328,10 @@ end
 | PDFium 渲染与缩略图 | `src/count_and_design/application/ai_statistics/pdf_rendering.py` |
 | 输入/输出数据结构 | `src/count_and_design/application/ai_statistics/models.py` |
 | Agent1 工作流状态 | `src/count_and_design/application/ai_statistics/workflow.py` |
-| 后台线程与 GUI 状态桥接 | `src/count_and_design/gui/viewmodels/ai_statistics.py` |
+| 识别后台任务与状态 | `src/count_and_design/application/workspace/recognition.py` |
+| GUI 状态投影 | `src/count_and_design/gui/adapters/ai_statistics.py` |
 | 分类复核页面 | `src/count_and_design/gui/views/ai_statistics/pages/classification.py` |
+
+## 桌面分类确认
+
+Array Layout 页码有断档时，点击 **Confirm Classification** 会列出待核查页。打开原图后，可返回更正分类，或为确属其他类型的页填写理由。取消会留在当前阶段。仅有临界分数时，原图复核可选，可直接确认进入下一阶段。

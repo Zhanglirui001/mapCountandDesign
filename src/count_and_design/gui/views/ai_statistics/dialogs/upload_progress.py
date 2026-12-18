@@ -32,9 +32,6 @@ class UploadProgressDialog(QDialog):
         self._setup_ui()
         self._apply_style()
 
-    def set_progress(self, value: int) -> None:
-        self._progress.setValue(max(0, min(100, value)))
-
     def close_without_cancel(self) -> None:
         self._user_closed = True
         self.close()
@@ -58,7 +55,7 @@ class UploadProgressDialog(QDialog):
         progress_row = QHBoxLayout()
         progress_row.setSpacing(10)
         self._progress = QProgressBar()
-        self._progress.setRange(0, 100)
+        self._progress.setRange(0, 0)
         self._progress.setTextVisible(False)
         self._progress.setFixedHeight(8)
         progress_row.addWidget(self._progress, 1)

@@ -1,5 +1,35 @@
 # Codex 接入、识别与复核
 
+CAB 线段/指定路径、LYNX Cluster/Label-Box 配对、跨页旋转缩放续接，以及已有项目属性
+原地修正已提供 MCP 操作。参数与约束见 [语义纠错接口](MCP_SEMANTIC_CORRECTIONS.md)。
+
+MCP 与 `cand` 可直接执行当前任务中的导入、纠错和阶段确认。导入 PDF 需要提供
+**Project Type** 和 **EOR**。可从已提供的项目设置、项目记录或图纸依据取得这些值。
+MCP 在缺少图纸属性时可打开表单。客户端不支持表单时，`requires_user_input` 返回有效选项。
+取消或拒绝表单后，本次操作结束。已导入的项目可用 `preview_project_context` 与
+`apply_corrections` 原地更新。表单提交仍针对发起时的窗口，并检查相关版本。
+
+同类识别错误可用独立脚本按规则生成批量操作，复用现有 MCP 的证据、预览和审计接口。
+使用方法见 [脚本批量纠错](BATCH_CORRECTIONS.md)，默认仅预览，提交需执行独立命令。
+
+局部结构修正也可通过 `preview_corrections` → `apply_corrections` 完成：
+
+明确标有 MATCHLINE 的同页分段布局可用 `set_matchline_layout` 专门修正：传目标 Node、`matchline_confirmed=true`、两侧原图标签 `reference_label`/`continuation_label`、两条对应边界 `reference_line`/`continuation_line`（归一化 `[x1,y1,x2,y2]`，水平线允许 y1=y2、垂直线允许 x1=x2）和两侧互不重叠的区域 `reference_region`/`continuation_region`。程序将 continuation 边界平移到 reference 边界，仅在计算视图中还原连续布局，重算 Row、偏移与 Box position，原始检测坐标保持不变。适用范围为同页、同尺度、平行且位于对应区域相反边缘的边界，不自动猜测旋转、缩放或跨页配对。
+
+两段检测明确属于同一条物理 Tracker 时，额外传 `tracker_pairs: [[reference_tracker_id, continuation_tracker_id]]`；程序校验片段接触边界且拼接后对齐，每个 ID 只能使用一次。未明确配对的完整 Tracker 不会自动合并。先用已有 MCP 操作确认并修正 Node 归属，再设置拼接关系。不得仅根据虚线、总数差异或 Row40/Row78 等跳号启用。普通页面继续使用原逻辑。
+
+关系保存在结果 `raw.matchline_layouts` 和修正审计中；后续几何或表格重建复用该关系。`clear_matchline_layout` 可针对单个 Node 撤销并恢复原页面坐标重建。预览和回执的 `repair_checks.matchline_nodes` 列出原始片段与物理 Tracker 的对应，`detected_trackers` 保留原始检测数量，`logical_detected_trackers` 是明确配对后的物理数量，不应删除原始片段强行对齐计数。上述能力需使用更新后的运行程序。
+
+- `update_node_properties`：传 `page_number`、Node 的 `entity_id`，以及 `box_position`、`panel_orientation`、`offset_snap_step_strings` 中需要修改的字段。`box_position` 是兼容输入名，实际更新 `special_row`，不移动检测框。LYNX 从内部 CAB 远端朝内外部交界起数，取对齐 Row 的 1-based 编号；CAB 横跨线延伸出 Node 时为 0，不能唯一对齐时保留待评。旧工程/人工小数可保留。方向/步长重算只作用于目标 Node。
+- `replace_node_rows`：传 Node 和完整 `rows: [{row_id?, name, entries: [{rackings, length_str}]}]`。用于增删、排序、合并行或调整行内条目；保留现有行的 `row_id`，新行省略 ID。未传入的行会移除。
+- `update_racking`：传 Node、`row_id`、从 0 开始的 `entry_index`，以及 `rackings` 和/或 `length_str`，局部修改单个条目。
+
+行 ID、条目、Node 当前属性由 `get_review_evidence` 返回。需要检查候选 Rows/路径时，使用 `preview_corrections(detail="full", ...)` 获取 `changed_node_details`、`semantic_pages`、`continuation_layouts` 及详细 `repair_checks`。默认 compact 会省略这些明细，可读取返回的 `details_path` 检查同一个 `preview_id`；再次调用预览会生成新候选，不能把已检查旧候选当作新候选的检查结果。后台比例尺任务完成后，使用 `get_job_status(job_id, detail="full")` 读取已有的 `job.preview`，不会重跑识别。
+
+所有操作都有明确参数 schema，继续执行页面证据、revision、预览和审计检查。结构编辑在同批检测几何重建后按顺序应用；不修改原始检测、OCR 参考值或其他 Node。后续修改同一 Node 的几何/串数仍可能重建其 Rows，应检查预览并在需要时同时提交结构修正。这些操作不建立跨页片段续接模型。
+
+名称、检测框、归属和上述结构编辑优先使用 MCP；只为运行版本缺失的具体能力使用 GUI。更新源码或 Skill 不会更新已部署 EXE，打包版需重新构建并更新配置后才具有新接口，不应为升级而重启未保存的图纸窗口。
+
 本文面向 Windows 打包版 Count and Design。一个 EXE 同时提供桌面界面和 MCP 服务，无需安装 Python、uv 或项目源码。
 
 接入后，可以在本地 Codex 桌面应用、CLI 或 IDE 扩展中要求：启动 Count and Design → 导入 PDF → 执行识别 → 查看疑点原图 → 提交修正。应用负责重算、保存修正记录和刷新界面。
@@ -11,10 +41,16 @@
 把打包后的 EXE 放在准备长期使用的位置。下文以本次生成的文件为例：
 
 ```text
-C:\Data\2D_design\count-and-design\dist\Count and Design v1.7.10.exe
+C:\Projects\count-and-design\dist\Count and Design v1.7.10.exe
 ```
 
 实际位置或版本号不同时，修改下方 `command` 为实际 EXE 的绝对路径。移动 EXE 或升级后文件名变化，也需要同步更新该路径。
+
+本地 MCP 推荐使用目录包（构建命令末尾加 `-- --onedir`）。目录包的 EXE 和
+旁边的 `_internal` 目录必须一起部署，不能只复制 EXE。可将它们一起放到原安装
+目录，保留原 EXE 名称和 MCP 配置路径。目录包直接读取依赖，避免单文件包每次
+启动展开全部模型和 DLL；在磁盘较慢或文件检查开销较大时，这一步可能耗尽 MCP
+启动等待时间。默认单文件构建仍用于现有发布和自动更新流程。
 
 ### 第 2 步：打开 Codex 配置文件
 
@@ -34,7 +70,7 @@ notepad "$env:USERPROFILE\.codex\config.toml"
 
 ```toml
 [mcp_servers.count-and-design]
-command = 'C:\Data\2D_design\count-and-design\dist\Count and Design v1.7.10.exe'
+command = 'C:\Projects\count-and-design\dist\Count and Design v1.7.10.exe'
 args = ['--mcp']
 startup_timeout_sec = 120
 tool_timeout_sec = 180
@@ -51,7 +87,7 @@ tool_timeout_sec = 180
 
 从源码版迁移时，移除旧的 Python 启动路径、模块参数、`cwd` 和 `COUNT_DESIGN_PROJECT_ROOT`；打包版默认不需要这些设置。
 
-MCP 接入配置不需要额外填写 OpenAI API Key。实际识别仍依赖应用的 OCR、LLM、Embedding 服务配置及本地模型。打包版支持读取内置配置，也支持通过 EXE 旁的 `.env` 覆盖配置；进程已有的环境变量优先。
+MCP 接入配置不需要额外填写 OpenAI API Key。实际识别仍依赖应用的 OCR、LLM、Embedding 服务配置及本地模型。打包版支持读取内置配置，也支持通过 EXE 旁的 `.env` 覆盖配置；`.env` 中的非空值优先，进程环境变量仅在 `.env` 未提供该配置时作为回退，启动时状态栏会提示回退的配置项。
 
 ### 第 4 步：保存配置并重启 Codex
 
@@ -76,7 +112,7 @@ Codex 根据配置启动 MCP 服务；注册 MCP 本身不会立即打开桌面�
 
 ## 多窗口与识别队列
 
-每次普通双击 EXE 都会新开一个独立窗口。每个窗口拥有独立的桥接地址、认证令牌、项目状态和复核数据；窗口标题显示 `window_id`，便于区分。
+每次普通双击 EXE 都会新开一个独立窗口。每个窗口拥有独立的桥接地址、项目状态和复核数据。工具通过 `list_sessions` 获取窗口 ID。
 
 同一个 Codex 会话可使用以下工具管理窗口：
 
@@ -112,25 +148,27 @@ Agent3 子进程会监测主窗口进程的退出，并持有独立的任务租�
 
 > 请使用 count-and-design 工具导入 `C:\drawings\project.pdf`，执行识别，然后查看疑点原图并修正证据明确的错误。不要为了让数量相等而强行补框，最后给出修改摘要和剩余问题。
 
-不必自己输入 `import_pdf`、`preview_corrections` 等 JSON 参数，Codex 会根据工具说明调用。要求另开或导入新项目时，Codex 应先调用 `start_session(new_window=True)`，保留已有窗口。`import_pdf` 默认拒绝覆盖已导入的 PDF，即使尚未开始识别；只有明确要求替换当前图纸时才传入 `replace_existing=True`。同一路径重复导入也受此保护。
+不必自己输入 `import_pdf`、`preview_corrections` 等 JSON 参数，Codex 会根据工具说明调用。导入前先调用 `list_sessions`，复用已选中的空窗口或目标明确的唯一空窗口；无窗口时调用 `start_session()`。明确要求另开窗口或目标窗口已有 PDF 时才新建窗口；多个窗口目标不明确时，用 `start_session()` 请求选窗表单。使用 MCP 的 `import_pdf` 导入，不通过鼠标点击上传对话框。沿用用户已明确提供的 Project Type/EOR（如 Harness-Revamp），不重复询问。`import_pdf` 默认拒绝覆盖已导入的 PDF，即使尚未开始识别；只有明确要求替换当前图纸时才传入 `replace_existing=True`。同一路径重复导入也受此保护。
 
-若已知连接方向，可以补充“连接方向为 P-N”等项目信息。未提供方向时，工具保留 unknown，并在摘要中提示极性/偏移解释仍需复核。
+导入缺少或无效的 Project Type/EOR 时，工具返回 `requires_user_input` 和缺少项的选项，不再请求原生 MCP 导入表单。Codex 使用客户端提问工具收集缺少项，等待明确提交后携带完整参数重新导入；没有提问工具时在聊天中询问。沿用已经明确提供的有效选择，用户取消则停止。
 
-### 可选：让 Codex 使用配套复核 Skill
+在 Agent2 审阅时从项目设置或图纸依据取得面板安装方向。可选 P-N（正极朝北）、P-S（正极朝南）、P-E（正极朝东）、P-W（正极朝西）、P-B（正极朝汇流箱）、N-B（负极朝汇流箱）。通过 `confirm_stage_review(stage=1, panel_orientation=<方向编码>, ...)` 保存后继续。该方向是 Agent3 计算所需的项目参数。
 
-MCP 提供操作能力，Skill 规定复核流程。只接入 MCP 就能调用工具；使用配套 Skill 可以让后续任务遵循一致的检查步骤。
+### 自动安装配套复核 Skill
 
-以下为可选开发资源，需要单独取得配套 Skill 文件；只持有 EXE 不影响 MCP 使用。已取得文件时，可以告诉 Codex：
+MCP 提供操作能力，Skill 规定复核流程。Count and Design 的 GUI 和 MCP 服务启动时都会检查当前用户的 `count-design-review` 技能目录，缺失时自动安装完整文件夹，包括 `SKILL.md`、`agents` 和所有 `references` 文档。源码运行、Python wheel 和按本仓库 spec 重新构建的 EXE 均支持此行为；旧 EXE 需要重新打包才会获得此能力。
 
-> 请先读取 `C:\Data\2D_design\count-and-design\integrations\codex\skills\count-design-review\SKILL.md`，按其中流程识别并复核当前 PDF。
-
-如果希望长期使用，可将整个 `count-design-review` 文件夹复制到个人技能目录：
+默认安装位置：
 
 ```text
-C:\Users\LiruiZhang\.codex\skills\count-design-review\SKILL.md
+%USERPROFILE%\.codex\skills\count-design-review\SKILL.md
 ```
 
-即把文件夹放在 `.codex\skills` 下，保留其中的 `SKILL.md`。重启后，在支持 Skill 提及的 Codex 输入框中选择 `count-design-review`，或明确要求使用该流程。
+如果启动进程设置了 `CODEX_HOME`，则安装到 `CODEX_HOME\skills\count-design-review`。它是 Codex 的进程环境变量，不从应用的 `.env` 读取。应用与 Codex 应在同一用户下运行，并使用相同的 `CODEX_HOME`。
+
+已有同名目录会原样保留，不自动更新或覆盖用户修改。复制失败不会阻止应用启动，日志会记录原因；解决权限或资源问题后，下次启动会重试。安装不修改 Codex 的 MCP 连接配置，MCP 仍需按前文接入。安装完成后重启 Codex 并新开聊天，以便发现新技能，然后可明确要求使用 `count-design-review`。
+
+需要手动安装时，将仓库的 `integrations\codex\skills\count-design-review` 整个文件夹复制到上述技能目录，保留全部子文件。
 
 ## 常见问题：先按现象排查
 
@@ -151,17 +189,17 @@ C:\Users\LiruiZhang\.codex\skills\count-design-review\SKILL.md
 
 ## 运行数据与更新
 
-Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime\windows\<实例目录>`：
+Windows 打包版的每个普通窗口默认在 `%LOCALAPPDATA%\CountAndDesign\runtime\windows\<实例目录>` 存放运行数据。源码窗口默认使用 `.codex-runtime/windows/<实例目录>`。
 
-- `bridge.json`：本地桥接地址、进程 ID 和认证令牌，正常关闭应用时删除。
-- `app.log`：由 MCP 自动启动桌面应用时记录的标准输出及错误日志。
-- `projects/<project_id>`：复核结果、证据和修正审计；应用关闭后仍保留。
+- `bridge.json` 保存本地桥接地址、进程和窗口标识，正常关闭时删除。
+- `app.log` 记录由 MCP 启动的桌面进程的标准输出和错误输出。
+- `count-and-design-review-*/<project_id>/` 保存本次会话的证据图片、纠错记录和复核汇总，正常关闭时清理。跨会话交接时，请在关闭前复制工具返回的文件。
 
-运行数据保存在用户目录，支持将 EXE 放在不允许普通用户写入的安装目录。Agent1/2 识别租约保存在 `%LOCALAPPDATA%\CountAndDesign\recognition-queue\windows` 下的各窗口子目录；Agent3 使用同一根目录下的 `agent3` 共享队列。
+历史项目库独立保存在 `%LOCALAPPDATA%\CountAndDesign\projects\history.sqlite3`。保存后的图纸、识别结果和 Count 项目可从 History Projects 打开。规则见 [历史项目存储](project-history.md)。
 
-通常无需设置环境变量。开发调试时可使用 `COUNT_DESIGN_BRIDGE_FILE` 固定某个桥接路径：相同路径仍只对应一个窗口。`COUNT_DESIGN_QUEUE_DIR` 可覆盖识别租约的根目录；使用同一根目录的窗口共用 Agent3 队列，Agent1/2 仍使用独立子目录。普通使用应保留默认值。所有窗口须使用更新后的程序；旧版无限制并行窗口不受新队列管理。
+Agent1/2 的租约默认位于 `%LOCALAPPDATA%\CountAndDesign\recognition-queue\windows` 的各窗口子目录，Agent3 使用同一根目录下的 `agent3` 共享队列。`COUNT_DESIGN_QUEUE_DIR` 可覆盖租约根目录。调试时可用 `COUNT_DESIGN_BRIDGE_FILE` 固定发现路径，相同路径只对应一个窗口。
 
-更新 EXE 前先导出需要保留的识别结果，再关闭旧应用及对应 MCP 会话。替换文件后检查 `command` 路径并重启 Codex。当前识别草稿不会在重启后自动恢复，审计文件保留不等于界面会自动恢复项目。
+更新 EXE 前先保存项目，并复制需要留存的复核文件，再关闭应用及对应 MCP 会话。替换文件后检查 `command` 路径并重启 Codex。需要继续项目时，从 History Projects 打开已保存的进度。若使用自行安装的复核 Skill 副本，也应更新该副本。
 
 ## 源码开发与重新打包
 
@@ -169,12 +207,12 @@ Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime
 
 ## 开发参考：一次完整工具调用
 
-当前提供 14 个 MCP 工具，包含窗口列表、识别取消，以及识别与复核工具。下面的参数示例供开发和排查使用，普通用户可以直接通过上面的自然语言提示词操作。
+当前 MCP 工具完整清单见 [工具与业务映射](CODEX_MCP_AGENT_ARCHITECTURE.md#mcp-工具清单与业务映射)，以运行实例的 `tools/list` 为准；包括批量 INV 重命名及后台修复计划工具。语义 op 不单独计为工具。下面的参数示例供开发和排查使用，普通用户可以直接通过上面的自然语言提示词操作。
 
 1. `start_session()`：连接已有桥接实例或启动带界面的实例。
-2. 在应用上传 PDF，或 `import_pdf(path="绝对路径")`。
+2. 在应用上传 PDF，或调用 `import_pdf(path="绝对路径", project_type="Harness or IBEX", eor="EVS")`，传入图纸对应的项目类型和 EOR。已有项目可用 `preview_project_context` 原地调整。
 3. `get_project_context()` 查看目标、Tracker 定义和业务规则。
-4. `start_recognition(stage="all")` 只选择下一个待运行阶段，返回 job_id；用 `get_job_status(job_id)` 查询。每个阶段完成后必须核验，不能一次自动跑完三个 Agent。显式 stage=0/1/2 分别运行分类、Overall 信息、Layout 元素。若已知连接方向，可传 `panel_orientation="P-N"`（还支持 P-S/P-E/P-W/P-B/N-B）；未知时不要猜测。
+4. `start_recognition(stage="all")` 启动下一阶段，通过 `get_job_status(job_id)` 查询进度。显式 stage=0/1/2 分别运行分类、Overall 信息、Layout 元素。Agent2 确认时通过 `panel_orientation` 提供图纸的安装方向，输入提示会列出有效方向。可从项目资料或图纸读取所需信息。
 5. `list_review_issues()`，随后 `get_review_evidence(page_number=12)`。工具返回真实 MCP ImageContent 原图和标注图，以及当前 revision、实体、表格与 evidence_id。小符号使用 bbox 请求局部图片。
 6. 提交预览，例如：
 
@@ -205,11 +243,13 @@ Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime
 
 默认采用快速结果审阅：直接读取已有识别结果，先列出“页码、可疑点、原因”，正常页不重复看图。用户只要疑点清单时，输出清单即结束；需要确认或修正具体疑点时，才读取对应原图或局部截图。不得把“已根据结果筛查”描述为“已逐页核对原图”。
 
-**Agent1：** `get_project_context().agent1_review` 返回 `overall_pages`、`layout_pages`、每页 score/threshold/category_scores、阈值上下 0.05 范围候选页、Layout 中断页和边界邻页。`suspicious_pages` 附带疑点原因，`review_pages` 仅含中断页和近阈值页，是候选清单，不要求全部读取图片；边界邻页仅供需要时参考。分数是 embedding 相似度，不是校准后的概率；连续性只能辅助判断。
+**Agent1：** `get_project_context().agent1_review` 返回 `overall_pages`、`layout_pages`、每页 score/threshold/category_scores、临界分数候选页（范围由 `CLASSIFICATION_REVIEW_MARGIN` 控制）、Layout 中断页和边界邻页。`suspicious_pages` 附带疑点原因，`review_pages` 仅含中断页和近阈值页，汇总待复核页。先查阅 Array Layout 中断页的原图，依据原图更正分类。确为其他类型的中断页需提供当前证据和 `gap_resolutions`。临界分数页可选择性复核，跳过时省略 `threshold_review_decision`。显式传入 `reviewed` 时，当前证据须覆盖所有临界分数页。分类分数来自 embedding 相似度，边界邻页与连续性可协助判断。
+
+GUI 提示阵列布置图页码通常连续，建议到对应页码复核。用户可选择「返回并检查」，回到分类页面查看和修改；也可明确选择「保留当前分类并继续」进入 Agent2。审阅记录以 `user_accepted_layout_gaps` 单独保存接受的页码，不声称已逐页查看原图。该选项仅接受 GUI 用户操作，MCP/CLI 仍需原图证据与逐页说明。
 
 快速调用：使用 `get_project_context(detail="compact", stage=0)`，保留所有页面和疑点信息，每页只返回前三个分类候选；`detail="full"` 可读取全部候选及原始诊断。`stage=1/2` 分别只加载 Agent2/3 的复核区段，省略 stage 则返回所有区段。Agent2 extraction 仍保留完整结构。
 
-同一会话和 revision 下，已查看原图的 evidence_id 可以复用，`available_evidence` 列出当前仍有效的 ID。后续“修改刚才四页”只需确认版本、复用证据、批量预览、提交；无须再次渲染原图。分类提交回执包含 `applied_changes` 和 `classification_counts`，可直接核对写入结果；提交后旧证据失效，结果复核可用空 evidence_ids 并在 notes 中保留此前原图结论。上述优化不绕过版本、原图证据及审计校验。正在运行的旧 MCP/桥接应用需要按本文的重启说明更新后才支持新参数；不要为了更新而中断未保存的识别草稿。
+同一会话和 revision 下，已查看原图的 evidence_id 可以复用，`available_evidence` 列出当前仍有效的 ID。后续“修改刚才四页”只需确认版本、复用证据、批量预览、提交；无须再次渲染原图。分类提交回执包含 `applied_changes` 和 `classification_counts`，可直接核对写入结果；提交后旧证据失效。可在 `notes` 保留此前看图结论，并仅为确认时仍需证明的页面获取当前证据。
 
 分类修正调用 `preview_stage_corrections(project_id, base_revision, stage=0, changes=[{"page_number": 3, "page_type": "Array Layout"}], evidence_ids=[...], reason="原图依据")`。合法类型为 `Overall Layout`、`Array Layout`、`Other`。检查预览后，用原有 `apply_corrections` 提交。分类修改会使下游结果失效。
 
@@ -217,7 +257,7 @@ Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime
 
 修正时复制 `extractions` 的完整结构，修改对应字段，再调用 `preview_stage_corrections(stage=1, changes=<所有 Overall 页的完整 extraction 列表>, ...)`。预览返回重建后的 Tracker 定义；提交会清除旧 Agent3/4 结果。保留未修改页和字段，不能只传一个局部字段。Agent2 可能合并重复图纸，`raw.consolidated_page_numbers` 标识同组原页；保留该映射，并查看组内所有页的证据，避免重复统计。若合并判断错误，应依据原图拆分 extraction，而不能直接累加重复总数。
 
-**每阶段完成结果审阅：** 调用 `confirm_stage_review(project_id, base_revision, stage=0或1或2, evidence_ids=[], notes="结果摘要与可疑点")` 即可继续，无须遍历原图。若确实看过图片，可提交有效 evidence_ids，记录会区分已看图页与结果审阅。真正修改识别内容仍要求对应页的有效原图证据。前序阶段未记录审阅时，下一阶段启动会被拒绝；记录保存至 `stage-reviews.json`。
+**每阶段完成结果审阅：** 调用 `confirm_stage_review(project_id, base_revision, stage=0或1或2, evidence_ids=[], notes="结果摘要与可疑点")` 可记录结果审阅。若有当前版本的图片证据，可提交 `evidence_ids` 记录已核对页。Agent1 中断页仍按上述规则处理，Agent2 需要面板方向，Agent3 需要完整的 Layout 页输出。工具启动后续阶段时要求已确认前序阶段并记录审阅。GUI 的阶段确认也会写入该记录，记录保存在会话临时目录的 `stage-reviews.json`。
 
 **Agent3：** `list_review_issues` 和 context 中 `diagnostics` 即使没有最终结果也可读取；返回错误、最后步骤/页码/详情、并行任务、应识别页与缺少输出页。`last_failure` 保存失败瞬间的任务上下文，生产子进程异常包含 Python 堆栈，便于 Codex 定位代码。最后页和并行任务只是定位线索，不保证就是根因。`get_review_evidence` 可读取任意原 PDF 页，失败页也能检查。已有输出返回原图与叠加图；无输出页返回原图、完整渲染尺寸和现有分类/OCR 数据。
 
@@ -225,13 +265,11 @@ Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime
 
 服务连接失败可以修复环境后重跑 `stage=2`。当前重跑是整个 Agent3 阶段，不是单页模型重试；进程崩溃前尚未返回的局部结果不保证保留。Codex 可以根据原图和本地脚本恢复草稿，但不能将未核实的页面补成空白后宣称识别成功。
 
-更新后，关闭旧桥接应用并重启 Codex MCP 会话，再调用 `start_session`。打包版的 EXE 路径或文件名变化时，必须更新配置中的 `command`。若曾将 Skill 复制到个人目录，应同步更新该副本，或直接使用仓库内最新版 Skill。
-
 ## 状态与一致性
 
-- 桌面应用是项目状态唯一持有者。MCP 是 STDIO 适配器，通过带随机令牌的 127.0.0.1 HTTP 桥接排队调用 Qt 主线程。
-- 打包 EXE 默认开启桥接，每次普通双击创建独立窗口；MCP 可选择已有窗口或新建窗口。显式指定同一桥接文件时复用对应窗口。源码环境仍在 `--codex-bridge <discovery.json>` 下开启；调试方式见单独的源码开发接入说明。
-- 用户手动上传和修改结果仍通过原 ViewModel。项目结果、分类或识别设置变化会使旧 revision/preview/evidence 失效；纯进度更新不会。识别与上传期间拒绝纠错写入。
+- 每个桌面窗口持有自己的项目与识别状态。MCP 和 `cand` 通过 `127.0.0.1` 的 HTTP 端点调用 Gateway，无需额外令牌或授权弹窗。窗口选择、项目资料、阶段前置条件和证据校验仍适用。线程和协议见 [桌面会话架构](SESSION_ARCHITECTURE.md)。
+- 打包 EXE 默认开启桥接，每次普通双击创建独立窗口；MCP 可选择已有窗口或新建窗口。显式指定同一桥接文件时复用对应窗口。源码普通启动也发布独立发现文件；调试方式见单独的源码开发接入说明。
+- GUI 与工具共用窗口的识别工作流。识别结果、分类或相关设置改变后，纠错须使用当前版本的预览和证据。进度通知沿用当前版本。识别与上传期间拒绝纠错写入。
 - 只有几何输入或匹配表格串数发生变化的 Node 才重建几何；同页其他 Node 和仅修改 INV 名称时的 Row 结构保留。目标 Node 的几何编辑仍可能替换其手工 Row，必须查看预览。
 - 修正预览和提交回执提供 `issue_changes`（消失、仍存、新增的问题记录）和 `repair_checks`（检测 Tracker 数、结构 Tracker 数、逐 Node 差异、校验状态与阻塞原因）。提交回执还提供 `preview_matches_published`，根据界面实际发布结果复核。问题记录消失不等于视觉正确；总数量接近不代表逐 Node 已正确。
 - `review_complete` 仅表示阶段审阅已记录；`repair_complete` 要求结构/数量检查通过、无错误问题、方向已知且 INV 参考不冲突，仍不代表已验证所有图纸的视觉准确率。残留问题需按根因标记待处理，不能仅以提交次数或问题数下降宣称全部修复。
@@ -240,10 +278,12 @@ Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime
 - 如果节点同时未出现在表格和检测结果里，仅靠表格对账无法发现；需结合具体区域的原图、未归属 Tracker/Box 或人工线索继续定位，不默认全图重查。
 - `get_review_summary` 额外导出 `manual-review.json` 并返回 `manual_review_path`，包含 PDF 路径、页码、缺失 Node 候选及显式人工待确认项，便于后续人工接手。候选项不计入正式设备数量；问题列表与导出汇总都会反映这些未解决项。
 - 修正操作不直接修改生产 Count 项目；先更新 AI Statistics 的识别草稿。原有确认/校验/导入 Count 流程继续可用。
-- 每次提交保存 before/after 审计 JSON，界面通过 `replace_element_result` 的 state_changed 信号立即刷新。数据保存在各窗口桥接文件同级的 `projects/<project_id>` 目录；应用关闭后仍保留。源码运行目录 `.codex-runtime` 已加入 Git 忽略。
+- 纠错提交把前后快照和回执写入本次会话的复核目录。发布后的结果通过识别状态更新到界面，成功纠错也会保存到已绑定的历史项目。
 - request_id 在当前应用会话内幂等。重试完全相同的请求返回原回执；同 ID 不同请求会被拒绝。
 
 ## 坐标与证据
+
+用户要求核实或修复时，Codex 沿用 `list_review_issues` → `get_review_evidence` → `preview_corrections` → `apply_corrections`，由当前智能体查看原图及叠加图，结合具体问题判断原因。只有列疑点的请求止于初筛；核实请求应报告看图结论，修复请求则继续完成有依据的修改及回执验证。细小符号看不清时缩小 bbox，并按需把 max_size 提高到 2400；归属不清时另取包含标签、连线和相邻分组的较大范围，保留局部细节图。原图仍无法确认的项目记录页码、实体和具体证据缺口。此流程复用现有工具，不增加专用批量视觉模型调用。
 
 工具输入框、图片工具的 detections/issues 框：页码从 1 开始，左上原点，xyxy 归一化到完整渲染页面（遵循 PDF 页面旋转），不包含 GUI 留白。截图缩放或裁剪不改变该坐标定义；bbox 仍相对于完整页面。
 
@@ -254,16 +294,17 @@ Windows 打包版每个窗口默认使用 `%LOCALAPPDATA%\CountAndDesign\runtime
 - 支持分类及完整 Agent2 数据修正、失败 Layout 页恢复、Node 新建、Tracker/Box 补删、检测框移动/归属、Node 改名、整页表格行替换。`delete_node` 仅允许删除已无子设备的 Node，需先转移或删除子设备；`rename_inv` 支持仅属于指定页的 INV，跨页合并分支会被拒绝。尚不支持自动回滚工具。
 - 纠错重建按 INV 分支身份保留节点，不使用可能重复或为空的名称作为唯一键。预览还会校验原有页面及未显式删除的节点未丢失。
 - 使用生产几何算法，Tracker 类型分配仍以当前串数与长度约束为依据。矛盾不会通过人为凑数解决；不确定情况继续留待复核。
-- jobs、preview、evidence 索引和幂等回执驻留应用内存；应用重启后的自动恢复留给后续阶段。审计完整快照仍会保存。
+- 重新打开历史项目时可继续使用已保存的结果和修改。作业、待提交预览、证据 ID 和请求回执属于原会话。
 - MCP 不能自行唤醒已经结束的 Codex 对话。当前对话查询任务并完成复核；应用中的识别任务可继续运行。
-- 每阶段记录已有结果的审阅结论后即可继续，不强制看图；审阅状态不跨应用重启自动恢复。只有实际修改才强制要求原图证据。
+- 阶段审阅记录属于当次会话。恢复项目后如需再次纠错，应重新获取当前版本和修改页的证据。
 
 ## 开发验证
 
 以下命令仅供源码开发环境使用；打包版接入按前文第 5 步验证。
 
 ```powershell
-uv run --extra mcp pytest tests/test_recognition_queue.py tests/test_agent3_process_cancellation.py tests/test_packaged_mcp_runtime.py tests/test_codex_integration.py tests/test_ai_statistics_tab.py tests/test_main_window_controllers.py
+uv sync --extra mcp --dev
+.\scripts\test.ps1 -Tier affected -Changed src/count_and_design/integration/mcp_server.py
 ```
 
 测试使用生成的 PDF 和离线识别草稿，验证真实几何重算、Agent4 数量、原图/叠加图、Qt 界面同步、本地 HTTP 调用、MCP 工具 schema 与原生图片、非法操作原子拒绝、版本冲突和幂等提交。真实模型/远程服务准确率还需要用实际项目 PDF 另外验收。

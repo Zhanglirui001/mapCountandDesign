@@ -1,11 +1,12 @@
 """Concrete LLM provider implementations."""
 
-from .bedrock import BedrockLlmProvider
+from .bedrock import BedrockOpenAIProvider, BedrockRouterProvider
 from .openrouter import OpenRouterLlmProvider
 from .qwen import QwenLlmProvider
 
 __all__ = [
-    "BedrockLlmProvider",
+    "BedrockOpenAIProvider",
+    "BedrockRouterProvider",
     "OpenRouterLlmProvider",
     "QwenLlmProvider",
 ]

@@ -9,7 +9,7 @@ from dataclasses import replace
 
 from ..models import NodeDraft, RackingEntryDraft, TrackerQuantity
 from .contracts import PanelOrientation, TrackerDefinition
-from .geometry import format_length, snap_positive
+from .geometry import format_offset
 
 
 _RACKING_WIDTH_PATTERN = re.compile(r"\d+")
@@ -29,6 +29,19 @@ def summarize_node_rows(
     example ``3-STR``) instead of a synthetic ``3-string``, so Agent4 can
     compare the structure per Tracker type.
     """
+
+    if "rows" not in node.manual_fields and any(
+        "cab_row_unreachable" in row.issues for row in node.rows
+    ):
+        # CAB placement is pending, but classification already counted Trackers.
+        by_code = {definition.code: definition.strings_per_tracker
+                   for definition in tracker_definitions}
+        total = 0
+        for quantity in node.tracker_counts:
+            match = _RACKING_WIDTH_PATTERN.search(quantity.tracker_type)
+            width = by_code.get(quantity.tracker_type, int(match.group()) if match else 0)
+            total += width * quantity.tracker_count
+        return total, node.tracker_counts
 
     widths: Counter[int] = Counter()
     for row in node.rows:
@@ -97,7 +110,7 @@ def recalculate_node(
             replace(
                 row,
                 racking_entries=entries,
-                rackings=tuple(entry.rackings for entry in entries),
+                rackings=tuple(entry.rackings for entry in entries) if entries else row.rackings,
             )
         )
     updated = replace(
@@ -140,9 +153,8 @@ def _recalculate_entry(
     polarity = _polarity_for_sides(orientation, north_side, east_side)
     length_str = entry.length_str
     if entry.offset_ratio_strings is not None:
-        length_str = format_length(
-            snap_positive(entry.offset_ratio_strings, snap_step),
-            entry.length_identifier,
+        length_str = format_offset(
+            entry.offset_ratio_strings, snap_step, entry.length_identifier,
         )
     return replace(
         entry,

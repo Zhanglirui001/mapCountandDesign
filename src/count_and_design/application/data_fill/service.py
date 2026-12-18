@@ -144,8 +144,12 @@ class _CompiledTarget:
 class DataFillService:
     """Prepare, solve and materialize project data-fill requests."""
 
-    def __init__(self, max_time_seconds: float = 10.0) -> None:
-        self.max_time_seconds = max(0.1, max_time_seconds)
+    def __init__(self, max_time_seconds: float | None = None) -> None:
+        from count_and_design.application.config import ExecutionConfig
+        max_time_seconds = ExecutionConfig.from_env().data_fill_solver_timeout_seconds if max_time_seconds is None else max_time_seconds
+        if max_time_seconds <= 0:
+            raise ValueError("Solver timeout must be positive.")
+        self.max_time_seconds = max_time_seconds
         self._active_solver: object | None = None
         self._solver_lock = threading.Lock()
         self._cancelled = threading.Event()

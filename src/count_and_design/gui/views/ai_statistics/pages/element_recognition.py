@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import replace
+from math import isclose, isfinite
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QRectF, Signal
+from PySide6.QtCore import Qt, QRectF, QSignalBlocker, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -15,13 +17,17 @@ from PySide6.QtGui import (
     QFontMetrics,
     QKeySequence,
     QPainter,
+    QPainterPath,
     QPalette,
     QPen,
     QPixmap,
     QShortcut,
+    QTransform,
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -31,20 +37,15 @@ from PySide6.QtWidgets import (
     QFrame,
     QGraphicsPixmapItem,
     QGraphicsRectItem,
-    QGraphicsScene,
     QGraphicsSimpleTextItem,
-    QGraphicsView,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QScrollBar,
     QSizePolicy,
     QSpinBox,
     QSplitter,
@@ -55,12 +56,18 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
+from .....application.formatting import (
+    MEASUREMENT_DECIMALS,
+    SCALE_DECIMALS,
+    format_measurement,
+)
 from .....application.ordering import (
     move_selected_items,
     natural_text_key,
@@ -75,10 +82,12 @@ from .....application.ai_statistics import (
     PanelOrientation,
     RackingEntryDraft,
     RecognitionIssue,
+    RecognitionIssueLevel,
     ReviewedTree,
     RowDraft,
     SourceReference,
     TrackerDefinition,
+    build_issue_groups,
     build_agent3_debug_payload,
     recalculate_node,
     replace_table_rows_and_recalculate,
@@ -89,20 +98,27 @@ from .....i18n import tr
 from .....application.ai_statistics.element_recognition.issues import format_issue_message
 from .....models import Node as ProjectNode
 from .....models import Row as ProjectRow
+from .....models.drawing_scale import DrawingScale
 from ...editable_table import ClickToEditTableWidget
 from ...ordered_selection import OrderedTreeWidget
-from ..widgets import WorkflowStagePage
+from ...widgets import disable_combo_scroll
+from ..widgets import DrawingPreview, WorkflowStagePage
 from .orientation_options import (
     PANEL_ORIENTATION_OPTIONS,
     panel_orientation_text,
 )
+from .lynx_review import LynxRelationEditor,CabRouteEditor,text as lynx_text
 
 
 _COLORS = {
     "node": QColor("#2563eb"),
     "tracker": QColor("#059669"),
     "box": QColor("#d97706"),
+    "label": QColor("#0891b2"),
+    "cluster": QColor("#7c3aed"),
     "table": QColor("#a855f7"),
+    "scale": QColor("#db2777"),
+    "matchline": QColor("#ea580c"),
     "issue": QColor("#dc2626"),
     "highlight": QColor("#00e5ff"),
 }
@@ -118,7 +134,7 @@ _ENTITY_ROLE = Qt.ItemDataRole.UserRole + 1
 _KIND_ROLE = Qt.ItemDataRole.UserRole + 2
 _ISSUE_ENTITY_ROLE = Qt.ItemDataRole.UserRole
 _ISSUE_PAGE_ROLE = Qt.ItemDataRole.UserRole + 1
-_ISSUE_SEVERITY_ROLE = Qt.ItemDataRole.UserRole + 2
+_ISSUE_LEVEL_ROLE = Qt.ItemDataRole.UserRole + 2
 _ISSUE_KEY_ROLE = Qt.ItemDataRole.UserRole + 3
 _ISSUE_MUTED_ROLE = Qt.ItemDataRole.UserRole + 4
 
@@ -146,11 +162,25 @@ def _exec_context_menu(menu: QMenu, global_position) -> QAction | None:
     return menu.exec(global_position)
 
 
-class NoWheelComboBox(QComboBox):
-    """Combo box whose value cannot be changed by the mouse wheel."""
+def _scale_feet_per_inch(scale: DrawingScale | None) -> float | None:
+    """Return the drawing scale in feet per inch, the unit reviewers read.
 
-    def wheelEvent(self, event) -> None:
-        event.ignore()
+    ``feet_per_pixel`` stays the stored field; pixels are a rendering detail
+    and must never reach a label, a tooltip, or a validation message. A page
+    without a PDF physical size has no PPI, so there is no value to show.
+    """
+
+    if scale is None or scale.pixels_per_inch is None:
+        return None
+    return float(scale.to_scale_dict()["feet_per_inch"])
+
+
+def _format_scale(scale: DrawingScale | None) -> str:
+    """Format the drawing scale in feet per inch, pixel values hidden."""
+
+    return format_measurement(
+        _scale_feet_per_inch(scale), SCALE_DECIMALS, keep_trailing_zeros=True
+    )
 
 
 class NoWheelSpinBox(QSpinBox):
@@ -165,13 +195,6 @@ class NoWheelDoubleSpinBox(QDoubleSpinBox):
 
     def wheelEvent(self, event) -> None:
         event.ignore()
-
-
-class NoWheelScrollBar(QScrollBar):
-    """Navigation handle that only responds to direct pointer interaction."""
-
-    def wheelEvent(self, event) -> None:
-        event.accept()
 
 
 class DetectionRectItem(QGraphicsRectItem):
@@ -205,66 +228,90 @@ class DetectionRectItem(QGraphicsRectItem):
         painter.restore()
 
 
-class DetectionCanvas(QGraphicsView):
+class DetectionCanvas(DrawingPreview):
     """Read-only zoomable drawing canvas with selectable detections."""
 
     entity_selected = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._scene = QGraphicsScene(self)
-        self.setScene(self._scene)
-        self.setHorizontalScrollBar(
-            NoWheelScrollBar(Qt.Orientation.Horizontal, self)
-        )
-        self.setVerticalScrollBar(
-            NoWheelScrollBar(Qt.Orientation.Vertical, self)
-        )
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.setTransformationAnchor(
-            QGraphicsView.ViewportAnchor.AnchorUnderMouse
-        )
-        self.setRenderHints(self.renderHints())
-        self.setBackgroundBrush(QBrush(QColor("#20242a")))
         self._rects: dict[str, QGraphicsRectItem] = {}
         self._last_centered_entity_id = ""
         self._rendered_image: bytes | None = None
         self._rendered_signature: object = _UNSET_PAGE_SIGNATURE
+        self._scale_label_item: QGraphicsSimpleTextItem | None = None
+        self._cab_highlight = None
+        self._cab_internal_highlight = None
+        self._canvas_selection_active = False
+        self._press_position = None
 
-    def show_page(self, png_bytes: bytes, page=None) -> None:
+    def show_page(self, png_bytes: bytes, page=None, *, scale=None,
+                  box_matches=None) -> None:
         """Draw a page, reusing the current scene when nothing changed.
 
         Editing the structure tree re-publishes the same page and image.
         Rebuilding the scene would re-decode a multi-megapixel PNG, recreate
         every detection item, and reset the user's zoom, pan, and selection,
         so an identical payload keeps the current preview untouched.
+
+        ``scale`` is the measured per-page scale; its value labels the region
+        the scale model detected (``page.scale_bbox``).
         """
 
-        signature = self._page_signature(page)
+        matches = dict(box_matches or {})
+        signature = self._page_signature(page, matches)
         if (
             png_bytes is self._rendered_image
             and signature == self._rendered_signature
         ):
+            # The measured value only relabels the existing box; rebuilding
+            # the scene here would reset the reviewer's zoom and pan.
+            self.update_scale_label(scale)
             return
         self._scene.clear()
+        self._cab_highlight = None
+        self._cab_internal_highlight = None
+        self._scale_label_item = None
         self._rects.clear()
         self._last_centered_entity_id = ""
         pixmap = QPixmap()
         pixmap.loadFromData(png_bytes, "PNG")
         if not pixmap.isNull():
-            self._scene.addItem(QGraphicsPixmapItem(pixmap))
+            background = QGraphicsPixmapItem(pixmap)
+            background.setZValue(-10)
+            self._scene.addItem(background)
+        for region in getattr(page, "region_images", ()):
+            patch = QPixmap()
+            if not patch.loadFromData(region.png_bytes, "PNG") or patch.isNull():
+                continue
+            item = QGraphicsPixmapItem(patch)
+            item.setPos(region.bounds.x1, region.bounds.y1)
+            item.setTransform(QTransform.fromScale(
+                (region.bounds.x2-region.bounds.x1)/patch.width(),
+                (region.bounds.y2-region.bounds.y1)/patch.height(),
+            ))
+            item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+            item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+            item.setZValue(-9)
+            item.setData(1, "cluster_region_image")
+            item.setData(0, region.region_id)
+            self._scene.addItem(item)
+        for segment in getattr(page,"cab_segments",()):
+            self._scene.addLine(*segment.start,*segment.end,QPen(QColor("#94a3b8"),2))
+        scale_box = getattr(page, "scale_bbox", None)
+        if scale_box is not None:
+            self._add_scale_detection(
+                scale_box,
+                scale,
+                int(getattr(page, "image_width", 0)),
+                int(getattr(page, "image_height", 0)),
+            )
         for detection in getattr(page, "detections", ()):
             box = detection.bbox
             item = DetectionRectItem(
                 QRectF(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
             )
-            color = (
-                _COLORS["issue"]
-                if detection.issues
-                else _COLORS.get(detection.kind.lower(), QColor("#7c3aed"))
-            )
-            item.setPen(QPen(color, 3))
-            item.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 18)))
+            self._style_detection(item, detection)
             item.setFlag(QGraphicsRectItem.GraphicsItemFlag.ItemIsSelectable, True)
             item.setData(0, detection.entity_id)
             item.setToolTip(
@@ -273,6 +320,9 @@ class DetectionCanvas(QGraphicsView):
             )
             self._scene.addItem(item)
             self._rects[detection.entity_id] = item
+            match = matches.get(detection.entity_id)
+            if match is not None:
+                self._add_box_cab_match(box, match)
         table_boxes = tuple(getattr(page, "table_bboxes", ()) or ())
         if not table_boxes:
             single_box = getattr(page, "table_bbox", None)
@@ -298,6 +348,26 @@ class DetectionCanvas(QGraphicsView):
         self._rendered_signature = signature
 
     @staticmethod
+    def _style_detection(item, detection):
+        color = (_COLORS["issue"] if detection.issues
+                 else _COLORS.get(detection.kind.lower(), QColor("#7c3aed")))
+        pen = QPen(color, 3)
+        pen.setCosmetic(True)
+        item.setPen(pen)
+        item.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 18)))
+
+    def update_detection_issues(self, previous, page):
+        """Apply name-review issue colors without replacing the drawing scene."""
+        if not isinstance(self._rendered_signature, tuple):
+            return
+        for old, detection in zip(previous.detections, page.detections, strict=True):
+            if bool(old.issues) != bool(detection.issues):
+                item = self._rects.get(detection.entity_id)
+                if item is not None:
+                    self._style_detection(item, detection)
+        self._rendered_signature = (*self._rendered_signature[:-1], self._detection_signature(page))
+
+    @staticmethod
     def _table_detection_label(source: str, index: int, total: int) -> str:
         """Return the table-box label shown for one crop."""
 
@@ -318,8 +388,27 @@ class DetectionCanvas(QGraphicsView):
             )
         )
 
+    def _add_box_cab_match(self, box, match) -> None:
+        """Draw the connector from a Box to the CAB point it was matched to.
+
+        A dashed line makes the association visible without implying the Box is
+        a cable: reviewers use it to spot a Box that landed on a fragment.
+        """
+
+        pen = QPen(QColor("#38bdf8"), 1.5, Qt.PenStyle.DashLine)
+        pen.setCosmetic(True)
+        line = self._scene.addLine(
+            (box.x1 + box.x2) / 2.0,
+            (box.y1 + box.y2) / 2.0,
+            float(match[0]),
+            float(match[1]),
+            pen,
+        )
+        line.setZValue(1)
+        line.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+
     @staticmethod
-    def _page_signature(page) -> object:
+    def _page_signature(page, box_matches=None) -> object:
         """Return only the canvas-relevant content of one page result."""
 
         if page is None:
@@ -330,6 +419,10 @@ class DetectionCanvas(QGraphicsView):
             table_boxes = (single_box,) if single_box is not None else ()
         source = str(getattr(page, "table_bbox_source", ""))
         return (
+            tuple((region.region_id, region.bounds, region.png_bytes)
+                  for region in getattr(page, "region_images", ())),
+            tuple(getattr(page,"cab_segments",())),
+            tuple(sorted((str(k), tuple(v)) for k, v in (box_matches or {}).items())),
             int(getattr(page, "image_width", 0)),
             int(getattr(page, "image_height", 0)),
             table_boxes,
@@ -341,17 +434,15 @@ class DetectionCanvas(QGraphicsView):
                 )
                 for index in range(len(table_boxes))
             ),
-            tuple(
-                (
-                    detection.entity_id,
-                    detection.kind,
-                    detection.confidence,
-                    detection.bbox,
-                    detection.label,
-                    tuple(detection.issues),
-                )
-                for detection in getattr(page, "detections", ())
-            ),
+            getattr(page, "scale_bbox", None),
+            DetectionCanvas._detection_signature(page),
+        )
+
+    @staticmethod
+    def _detection_signature(page):
+        return tuple(
+            (d.entity_id, d.kind, d.confidence, d.bbox, d.label, tuple(d.issues))
+            for d in getattr(page, "detections", ())
         )
 
     def _add_table_detection(
@@ -398,15 +489,71 @@ class DetectionCanvas(QGraphicsView):
         item.setToolTip(label_text)
         self._scene.addItem(item)
 
-    def fit_page(self) -> None:
-        if not self._scene.sceneRect().isEmpty():
-            self.fitInView(
-                self._scene.sceneRect(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-            )
+    @staticmethod
+    def _scale_detection_label(scale) -> str:
+        """Return the canvas label of the detected scale region.
+
+        The drawn scale is a physical ratio, so the label reports feet per inch;
+        the pixel ratio the recognizer measured stays in the model.
+        """
+
+        label = tr("ai_statistics.element_recognition.scale_bbox", "Scale")
+        value = _format_scale(scale)
+        return f"{label} {value} ft/in" if value else label
+
+    def _add_scale_detection(
+        self,
+        box,
+        scale,
+        image_width: int,
+        image_height: int,
+    ) -> None:
+        """Draw the region the scale model detected on this page."""
+
+        rect = QRectF(box.x1, box.y1, box.x2 - box.x1, box.y2 - box.y1)
+        item = QGraphicsRectItem(rect)
+        color = _COLORS["scale"]
+        pen = QPen(color, 3)
+        pen.setCosmetic(True)
+        pen.setStyle(Qt.PenStyle.DashDotLine)
+        item.setPen(pen)
+        item.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 12)))
+        item.setZValue(0.4)
+        item.setData(1, "scale_detection")
+        label_text = self._scale_detection_label(scale)
+        label = QGraphicsSimpleTextItem(label_text, item)
+        font = label.font()
+        positive_dimensions = tuple(
+            value for value in (image_width, image_height) if value > 0
+        )
+        shortest_side = min(positive_dimensions) if positive_dimensions else 1000
+        font.setPixelSize(max(10, round(shortest_side * 0.012)))
+        font.setBold(False)
+        label.setFont(font)
+        label.setBrush(QBrush(color))
+        label.setPen(QPen(Qt.PenStyle.NoPen))
+        label.setPos(rect.left() + 2.0, rect.top() + 2.0)
+        label.setData(1, "scale_detection_label")
+        item.setToolTip(label_text)
+        self._scale_label_item = label
+        self._scene.addItem(item)
+
+    def update_scale_label(self, scale) -> None:
+        """Relabel the detected scale box without rebuilding the scene."""
+
+        if self._scale_label_item is None:
+            return
+        label_text = self._scale_detection_label(scale)
+        self._scale_label_item.setText(label_text)
+        parent = self._scale_label_item.parentItem()
+        if parent is not None:
+            parent.setToolTip(label_text)
 
     def clear_page(self) -> None:
         self._scene.clear()
+        self._cab_highlight = None
+        self._cab_internal_highlight = None
+        self._scale_label_item = None
         self._rects.clear()
         self._last_centered_entity_id = ""
         self._rendered_image = None
@@ -418,34 +565,76 @@ class DetectionCanvas(QGraphicsView):
         self._scene.clearSelection()
         for rect in self._rects.values():
             rect.setZValue(0)
+        self.show_cab_path()
 
-    def select_entity(self, entity_id: str) -> None:
+    def select_entity(self, entity_id: str, *, related=(), center=True) -> None:
         self._scene.clearSelection()
         for rect in self._rects.values():
             rect.setZValue(0)
         item = self._rects.get(entity_id)
         if item is not None:
             item.setSelected(True)
-            item.setZValue(1)
-            if entity_id != self._last_centered_entity_id:
+            item.setZValue(2)
+            if center and not self._canvas_selection_active and entity_id != self._last_centered_entity_id:
                 self.centerOn(item)
                 self._last_centered_entity_id = entity_id
+        for related_id in related:
+            rect = self._rects.get(related_id)
+            if rect is not None:
+                rect.setSelected(True)
+                rect.setZValue(max(1,rect.zValue()))
+
+    def show_cab_path(self, points=(), related=(), *, internal=()) -> None:
+        for attribute, vertices, color in (
+            ("_cab_highlight", points, "#f59e0b"),
+            ("_cab_internal_highlight", internal, "#7c3aed"),
+        ):
+            item = getattr(self, attribute)
+            if item is not None:
+                self._scene.removeItem(item)
+            item = None
+            if len(vertices) > 1:
+                path = QPainterPath()
+                path.moveTo(*vertices[0])
+                for point in vertices[1:]:
+                    path.lineTo(*point)
+                pen = QPen(QColor(color), 3)
+                pen.setCosmetic(True)
+                item = self._scene.addPath(path, pen)
+                item.setZValue(2)
+            setattr(self, attribute, item)
+
+        for entity_id in related:
+            rect = self._rects.get(entity_id)
+            if rect is not None:
+                rect.setSelected(True)
+                rect.setZValue(max(1, rect.zValue()))
+
+    def mousePressEvent(self, event) -> None:
+        self._press_position = event.position() if event.button() == Qt.MouseButton.LeftButton else None
+        super().mousePressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         super().mouseReleaseEvent(event)
-        for item in self._scene.selectedItems():
-            entity_id = item.data(0)
-            if entity_id:
-                self.select_entity(str(entity_id))
-                self.entity_selected.emit(str(entity_id))
-                break
-
-    def wheelEvent(self, event) -> None:
-        delta = event.angleDelta().y()
-        if delta:
-            factor = 1.2 if delta > 0 else 1 / 1.2
-            self.scale(factor, factor)
-        event.accept()
+        pressed = self._press_position
+        self._press_position = None
+        if event.button() != Qt.MouseButton.LeftButton or pressed is None:
+            return
+        if (event.position()-pressed).manhattanLength() >= QApplication.startDragDistance():
+            return
+        hits = [item for item in self.items(event.position().toPoint())
+                if isinstance(item,DetectionRectItem)]
+        if not hits:
+            return
+        # A highlighted Node must not intercept clicks on its nested detections.
+        item = min(hits,key=lambda hit: hit.rect().width()*hit.rect().height())
+        entity_id = str(item.data(0))
+        self._canvas_selection_active = True
+        try:
+            self.select_entity(entity_id, center=False)
+            self.entity_selected.emit(entity_id)
+        finally:
+            self._canvas_selection_active = False
 
 
 class StructureTreeWidget(OrderedTreeWidget):
@@ -457,34 +646,13 @@ class StructureTreeWidget(OrderedTreeWidget):
         return item.data(0, _KIND_ROLE), id(parent) if parent is not None else "root"
 
 
-class IssueListWidget(QListWidget):
-    """Issue list that can divide selected-page results from all others."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._divider_before_row: int | None = None
-
-    def set_divider_before_row(self, row: int | None) -> None:
-        self._divider_before_row = row
-        self.viewport().update()
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        row = self._divider_before_row
-        if row is None or row <= 0 or row >= self.count():
-            return
-        rect = self.visualItemRect(self.item(row))
-        painter = QPainter(self.viewport())
-        painter.setPen(QPen(QColor("#cbd5e1"), 1))
-        painter.drawLine(rect.left() + 8, rect.top(), rect.right() - 8, rect.top())
-
-
 class IssueItemDelegate(QStyledItemDelegate):
-    """Render only the issue-level prefix in its severity color."""
+    """Render the causal-level prefix in its own color."""
 
     _PREFIX_COLORS = {
-        "error": QColor("#b91c1c"),
-        "warning": QColor("#b45309"),
+        "root_cause": QColor("#b91c1c"),
+        "derived_impact": QColor("#2563eb"),
+        "review_finding": QColor("#b45309"),
     }
     _MESSAGE_COLOR = QColor("#0f172a")
     _MUTED_COLOR = QColor("#94a3b8")
@@ -529,7 +697,7 @@ class IssueItemDelegate(QStyledItemDelegate):
             self._MUTED_COLOR
             if muted
             else self._PREFIX_COLORS.get(
-                str(index.data(_ISSUE_SEVERITY_ROLE)),
+                str(index.data(_ISSUE_LEVEL_ROLE)),
                 styled_option.palette.color(QPalette.ColorRole.Text),
             )
         )
@@ -559,8 +727,9 @@ class ElementRecognitionPage(WorkflowStagePage):
     inv_settings_changed = Signal(str, object, float)
     project_settings_changed = Signal(object, float)
     table_review_changed = Signal(object)
+    result_review_changed = Signal(object)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, *, submit_rename=None) -> None:
         super().__init__(
             "ElementRecognitionPage",
             "ai_statistics.element_recognition.confirm",
@@ -570,8 +739,13 @@ class ElementRecognitionPage(WorkflowStagePage):
         self._request: ElementRecognitionRequest | None = None
         self._result: ElementRecognitionResult | None = None
         self._tree = ReviewedTree()
-        self._page_images: dict[int, bytes] = {}
+        self._submit_rename = submit_rename
+        self._renaming = False
+        self._page_images: Mapping[int, bytes] = {}
         self._page_entries: tuple[tuple[str, int], ...] = ()
+        # Page PPI derived from the PDF's physical page size. Cached because a
+        # manual scale edit needs it without blocking on the PDF more than once.
+        self._page_ppi_cache: dict[tuple[str, int, int], float | None] = {}
         self._table_rows_snapshot: tuple[NodeStringTableRow, ...] = ()
         self._tree_updating = False
         self._property_updating = False
@@ -582,6 +756,17 @@ class ElementRecognitionPage(WorkflowStagePage):
         # result: they stay in this page and are dropped with the result.
         self._muted_issue_keys: set[tuple[object, ...]] = set()
         self._clipboard: InvDraft | NodeDraft | RowDraft | None = None
+        # The INV whose scale the property panel currently displays. The
+        # scale field commits on focus loss, which can already belong to the
+        # next selection, so the edit must target the INV it was filled from.
+        self._scale_inv_index: int | None = None
+        # (INV index, typed text) recorded while the user edits the scale, so
+        # a click straight onto another tree item still commits the value to
+        # the INV it was typed for instead of dropping it.
+        self._pending_scale_edit: tuple[int, str] | None = None
+        # (INV index, text) last written into the field. The panel shows a
+        # rounded scale, so leaving the displayed text alone is not an edit.
+        self._scale_shown: tuple[int, str] | None = None
         self._shortcuts: list[QShortcut] = []
         self._setup_ui()
         self._setup_shortcuts()
@@ -607,9 +792,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         panel.setObjectName("panel")
         # Ignore the toolbar's size hints so the handle can put the canvas at
         # any width, down to a fully collapsed pane.
-        panel.setSizePolicy(
-            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
-        )
+        panel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -619,7 +802,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         controls = QHBoxLayout(toolbar)
         controls.setContentsMargins(8, 6, 8, 6)
         controls.setSpacing(6)
-        self.page_combo = NoWheelComboBox()
+        self.page_combo = disable_combo_scroll(QComboBox())
         self.page_combo.currentIndexChanged.connect(self._show_selected_page)
         controls.addWidget(self.page_combo, 1)
         self.fit_button = QPushButton()
@@ -660,7 +843,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         project_settings = QWidget()
         project_form = QFormLayout(project_settings)
         project_form.setContentsMargins(0, 0, 0, 0)
-        self.project_orientation = NoWheelComboBox()
+        self.project_orientation = disable_combo_scroll(QComboBox())
         self._populate_orientation_combo(self.project_orientation)
         self.project_snap_step = NoWheelDoubleSpinBox()
         self.project_snap_step.setRange(0.5, 1000.0)
@@ -703,17 +886,20 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.issue_search_button.setObjectName("agent3CompactButton")
         self.issue_search_button.clicked.connect(self._apply_issue_search)
         issue_search_layout.addWidget(self.issue_search_button)
+        self.show_derived_checkbox = QCheckBox()
+        self.show_derived_checkbox.setObjectName("agent3ShowDerivedIssues")
+        self.show_derived_checkbox.setChecked(False)
+        self.show_derived_checkbox.toggled.connect(self._populate_issues)
+        issue_search_layout.addWidget(self.show_derived_checkbox)
         issues_layout.addLayout(issue_search_layout)
-        self.issues = IssueListWidget()
+        self.issues = QTreeWidget()
         self.issues.setObjectName("agent3IssueList")
+        self.issues.setHeaderHidden(True)
+        self.issues.setUniformRowHeights(True)
         self.issues.setItemDelegate(IssueItemDelegate(self.issues))
         self.issues.itemClicked.connect(self._select_issue)
-        self.issues.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu
-        )
-        self.issues.customContextMenuRequested.connect(
-            self._show_issue_context_menu
-        )
+        self.issues.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.issues.customContextMenuRequested.connect(self._show_issue_context_menu)
         issues_layout.addWidget(self.issues)
         issue_buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         issue_buttons.rejected.connect(self.issues_dialog.close)
@@ -746,9 +932,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             QAbstractItemView.EditTrigger.DoubleClicked
             | QAbstractItemView.EditTrigger.EditKeyPressed
         )
-        self.structure_tree.setContextMenuPolicy(
-            Qt.ContextMenuPolicy.CustomContextMenu
-        )
+        self.structure_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.structure_tree.customContextMenuRequested.connect(
             self._show_tree_context_menu
         )
@@ -792,33 +976,48 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.properties_form.setFieldGrowthPolicy(
             QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow
         )
-        self.properties_form.setRowWrapPolicy(
-            QFormLayout.RowWrapPolicy.WrapLongRows
-        )
+        self.properties_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         properties_layout.addLayout(self.properties_form)
         self.name_edit = QLineEdit()
         self.name_edit.editingFinished.connect(self._apply_properties)
-        self.orientation_combo = NoWheelComboBox()
+        self.orientation_combo = disable_combo_scroll(QComboBox())
         self._populate_orientation_combo(self.orientation_combo)
         self.snap_step = NoWheelDoubleSpinBox()
         self.snap_step.setRange(0.5, 1000.0)
         self.snap_step.setSingleStep(0.5)
         self.snap_step.setDecimals(1)
+        # The drawing scale belongs to the page, i.e. to the INV, so it lives
+        # in the INV branch of this panel instead of the CAB Route tab.
+        self.scale_row = QWidget()
+        scale_layout = QHBoxLayout(self.scale_row)
+        scale_layout.setContentsMargins(0, 0, 0, 0)
+        self.scale_edit = QLineEdit()
+        self.scale_edit.setObjectName("agent3InvScale")
+        self.scale_edit.textEdited.connect(self._record_scale_edit)
+        self.scale_edit.editingFinished.connect(self._apply_inv_scale)
+        self.scale_badge = QLabel()
+        self.scale_badge.setObjectName("agent3InvScaleSource")
+        scale_layout.addWidget(self.scale_edit, 1)
+        scale_layout.addWidget(self.scale_badge)
         self.node_strings = NoWheelSpinBox()
         self.node_strings.setRange(0, 100000)
         self.node_strings.setEnabled(False)
         self.tracker_counts = QLineEdit()
         self.tracker_counts.setEnabled(False)
-        self.box_position = NoWheelDoubleSpinBox()
-        self.box_position.setRange(-100000, 100000)
-        self.box_position.setSingleStep(0.5)
-        self.box_position.editingFinished.connect(self._apply_properties)
+        self.special_row = NoWheelDoubleSpinBox()
+        self.special_row.setRange(0, 100000)
+        self.special_row.setSingleStep(0.5)
+        # Box position is a measured value: Agent3 rounds it to two decimals, so
+        # the editor never shows trailing digits the measurement does not have.
+        self.special_row.setDecimals(MEASUREMENT_DECIMALS)
+        self.special_row.editingFinished.connect(self._apply_properties)
         self.recalculate_button = QPushButton()
         self.recalculate_button.clicked.connect(self._apply_settings)
         self.property_labels = {
             "name": QLabel(),
             "orientation": QLabel(),
             "snap": QLabel(),
+            "scale": QLabel(),
             "strings": QLabel(),
             "trackers": QLabel(),
             "box": QLabel(),
@@ -830,10 +1029,9 @@ class ElementRecognitionPage(WorkflowStagePage):
             self.property_labels["orientation"], self.orientation_combo
         )
         self.properties_form.addRow(self.property_labels["snap"], self.snap_step)
-        self.properties_form.addRow(self.property_labels["box"], self.box_position)
-        self.properties_form.addRow(
-            self.property_labels["strings"], self.node_strings
-        )
+        self.properties_form.addRow(self.property_labels["scale"], self.scale_row)
+        self.properties_form.addRow(self.property_labels["box"], self.special_row)
+        self.properties_form.addRow(self.property_labels["strings"], self.node_strings)
         self.properties_form.addRow(
             self.property_labels["trackers"], self.tracker_counts
         )
@@ -850,7 +1048,22 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.property_scroll.setWidget(property_content)
         self.property_stack.addWidget(self.property_scroll)
         property_layout.addWidget(self.property_stack)
-        self.review_splitter.addWidget(property_panel)
+        self.detail_tabs = QTabWidget()
+        self.detail_tabs.addTab(
+            property_panel, lynx_text("node_properties", "Node Properties")
+        )
+        self.lynx_relations = LynxRelationEditor()
+        self.cab_editor = CabRouteEditor()
+        self.detail_tabs.addTab(
+            self.lynx_relations, lynx_text("relation", "Node–Box Relation")
+        )
+        self.detail_tabs.addTab(self.cab_editor, lynx_text("cab_route", "CAB Route"))
+        self.lynx_relations.saved.connect(self._apply_lynx_relations)
+        self.lynx_relations.entity_selected.connect(self._focus_lynx_entity)
+        self.cab_editor.saved.connect(self._apply_cab_edit)
+        self.detail_tabs.setTabVisible(1, False)
+        self.detail_tabs.setTabVisible(2, False)
+        self.review_splitter.addWidget(self.detail_tabs)
         self.table_review_panel = self._build_table_review_panel()
         self.review_splitter.addWidget(self.table_review_panel)
         self.table_review_panel.hide()
@@ -863,16 +1076,14 @@ class ElementRecognitionPage(WorkflowStagePage):
     def _build_table_review_panel(self) -> QWidget:
         panel = QFrame()
         panel.setObjectName("panel")
-        panel.setSizePolicy(
-            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored
-        )
+        panel.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(6)
         self.table_review_title = QLabel()
         self.table_review_title.setObjectName("agent3PropertyTitle")
         layout.addWidget(self.table_review_title)
-        self.table_review_table = ClickToEditTableWidget(0, 2)
+        self.table_review_table = ClickToEditTableWidget(0, 3)
         self.table_review_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
@@ -881,6 +1092,9 @@ class ElementRecognitionPage(WorkflowStagePage):
         )
         self.table_review_table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeMode.ResizeToContents
+        )
+        self.table_review_table.horizontalHeader().setSectionResizeMode(
+            2, QHeaderView.ResizeMode.ResizeToContents
         )
         layout.addWidget(self.table_review_table, 1)
         actions = QHBoxLayout()
@@ -979,12 +1193,11 @@ class ElementRecognitionPage(WorkflowStagePage):
             for row in rows:
                 index = self.table_review_table.rowCount()
                 self.table_review_table.insertRow(index)
-                self.table_review_table.setItem(
-                    index, 0, QTableWidgetItem(row.node)
-                )
+                self.table_review_table.setItem(index, 0, QTableWidgetItem(row.node))
                 self.table_review_table.setItem(
                     index, 1, QTableWidgetItem(str(row.string_number))
                 )
+                self.table_review_table.setItem(index, 2, QTableWidgetItem(row.cable_type))
             self.table_review_table.blockSignals(False)
             self.table_review_table.verticalScrollBar().setValue(scroll)
         enabled = page is not None and self._request is not None
@@ -997,6 +1210,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.table_review_table.insertRow(row)
         self.table_review_table.setItem(row, 0, QTableWidgetItem(""))
         self.table_review_table.setItem(row, 1, QTableWidgetItem("0"))
+        self.table_review_table.setItem(row, 2, QTableWidgetItem(""))
         self.table_review_table.setCurrentCell(row, 0)
         self.table_review_table.editItem(self.table_review_table.item(row, 0))
 
@@ -1019,13 +1233,13 @@ class ElementRecognitionPage(WorkflowStagePage):
             for index in range(self.table_review_table.rowCount()):
                 name_item = self.table_review_table.item(index, 0)
                 count_item = self.table_review_table.item(index, 1)
+                cable_item = self.table_review_table.item(index, 2)
                 name = name_item.text().strip() if name_item is not None else ""
-                count = int(
-                    count_item.text().strip() if count_item is not None else ""
-                )
+                count = int(count_item.text().strip() if count_item is not None else "")
                 if not name or count < 0:
                     raise ValueError
-                rows.append(NodeStringTableRow(name, count))
+                cable_type = cable_item.text().strip() if cable_item is not None else ""
+                rows.append(NodeStringTableRow(name, count, cable_type))
         except ValueError:
             QMessageBox.warning(
                 self,
@@ -1065,14 +1279,13 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.issues_dialog.activateWindow()
 
     def debug_export_payload(self) -> dict[str, object]:
-        """Return the current self-contained Agent3 diagnostic document."""
+        """Return Agent3 diagnostics with source PDF references and no page PNGs."""
 
         if self._result is None:
             return {}
         return build_agent3_debug_payload(
             self._request,
             self._result,
-            self._page_images,
         )
 
     def _export_debug_json(self) -> None:
@@ -1129,6 +1342,8 @@ class ElementRecognitionPage(WorkflowStagePage):
     def set_request(self, request: ElementRecognitionRequest | None) -> None:
         request_changed = request != self._request
         self._request = request
+        if request_changed:
+            self._page_ppi_cache.clear()
         if request_changed or self.mapping_table.rowCount() == 0:
             self._rebuild_settings()
         if self._result is None:
@@ -1142,9 +1357,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.project_orientation.setCurrentIndex(
             _ORIENTATIONS.index(request.default_panel_orientation)
         )
-        self.project_snap_step.setValue(
-            request.default_offset_snap_step_strings
-        )
+        self.project_snap_step.setValue(request.default_offset_snap_step_strings)
         settings = {item.inv_name: item for item in request.inv_settings}
         for inv_name in request.expected_inv_names:
             row = self.mapping_table.rowCount()
@@ -1153,8 +1366,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             inv_setting = settings.get(inv_name)
             orientation = (
                 inv_setting.panel_orientation
-                if inv_setting is not None
-                and inv_setting.panel_orientation is not None
+                if inv_setting is not None and inv_setting.panel_orientation is not None
                 else request.default_panel_orientation
             )
             snap_step = (
@@ -1162,7 +1374,7 @@ class ElementRecognitionPage(WorkflowStagePage):
                 if inv_setting is not None
                 else request.default_offset_snap_step_strings
             )
-            orientation_combo = NoWheelComboBox()
+            orientation_combo = disable_combo_scroll(QComboBox())
             self._populate_orientation_combo(orientation_combo)
             orientation_combo.setCurrentIndex(_ORIENTATIONS.index(orientation))
             snap_editor = NoWheelDoubleSpinBox()
@@ -1171,13 +1383,17 @@ class ElementRecognitionPage(WorkflowStagePage):
             snap_editor.setDecimals(1)
             snap_editor.setValue(snap_step)
             orientation_combo.currentIndexChanged.connect(
-                lambda _index, inv=inv_name, combo=orientation_combo, snap=snap_editor: self.inv_settings_changed.emit(
-                    inv, combo.currentData(), snap.value()
+                lambda _index, inv=inv_name, combo=orientation_combo, snap=snap_editor: (
+                    self.inv_settings_changed.emit(
+                        inv, combo.currentData(), snap.value()
+                    )
                 )
             )
             snap_editor.editingFinished.connect(
-                lambda inv=inv_name, combo=orientation_combo, snap=snap_editor: self.inv_settings_changed.emit(
-                    inv, combo.currentData(), snap.value()
+                lambda inv=inv_name, combo=orientation_combo, snap=snap_editor: (
+                    self.inv_settings_changed.emit(
+                        inv, combo.currentData(), snap.value()
+                    )
                 )
             )
             self.mapping_table.setCellWidget(row, 1, orientation_combo)
@@ -1186,15 +1402,45 @@ class ElementRecognitionPage(WorkflowStagePage):
     def set_result(
         self,
         result: ElementRecognitionResult | None,
-        page_images: dict[int, bytes] | None = None,
+        page_images: Mapping[int, bytes] | None = None,
+        *, running: bool = False,
     ) -> None:
         current_page = self.page_combo.currentData()
         previous_result = self._result
         self._result = result
+        draft = running or bool(result is not None and result.raw.get("partial"))
+        if self._renaming and result is not None and previous_result is not None and not draft:
+            self._tree = result.reviewed_tree
+            self._page_images = page_images or {}
+            previous_page = next((p for p in previous_result.pages if p.page_number == current_page), None)
+            page = self._page_for_number(current_page)
+            if page is not None and previous_page is not None and page.detections is not previous_page.detections:
+                self.canvas.update_detection_issues(previous_page, page)
+            if result.all_issues != previous_result.all_issues:
+                self._populate_issues()
+            return
+        self.properties.setEnabled(not draft)
+        self.settings_dialog.setEnabled(not draft)
+        self.table_review_panel.setEnabled(not draft)
+        self.structure_tree.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers if draft else (
+            QAbstractItemView.EditTrigger.DoubleClicked | QAbstractItemView.EditTrigger.EditKeyPressed))
+        self.structure_tree.setDragEnabled(not draft)
+        self.structure_tree.setAcceptDrops(not draft)
+        self.structure_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu if draft
+                                                else Qt.ContextMenuPolicy.CustomContextMenu)
+        for name in ("lynx_relations", "cab_editor"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(not draft)
         self._page_images = page_images or {}
+        # While Agent3 is still writing the draft, the issue list is derived
+        # from partial results; keep the button visible but inert until the
+        # recognition finishes.
+        self.issues_button.setEnabled(not draft)
         self.debug_export_button.setEnabled(result is not None)
         if result is None:
             self._tree = ReviewedTree()
+            self._sync_lynx_context()
             self._render_tree()
             self._refresh_page_options(current_page)
             self._populate_issues()
@@ -1212,6 +1458,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         else:
             selected_path, selected_entity, expanded = None, "", None
         self._tree = result.reviewed_tree
+        self._sync_lynx_context()
         self._refresh_page_options(current_page)
         if tree_changed:
             self._render_tree(selected_path, selected_entity, expanded)
@@ -1234,7 +1481,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         self._show_page_number(
             page if page is not None else self._page_number_for_inv(inv_name)
         )
-        item = self._inv_item(inv_name, recognition_id)
+        item = self._inv_item(inv_name, recognition_id, page=page)
         if item is None:
             return False
         self.structure_tree.setCurrentItem(item)
@@ -1261,10 +1508,8 @@ class ElementRecognitionPage(WorkflowStagePage):
             self._select_entity_in_tree(recognition_id)
             if self._item_for_entity(recognition_id) is not None:
                 return True
-        page_number = (
-            page if page is not None else self._page_number_for_inv(inv_name)
-        )
-        item = self._node_item(inv_name, node_name)
+        page_number = page if page is not None else self._page_number_for_inv(inv_name)
+        item = self._node_item(inv_name, node_name, page=page)
         if item is None:
             # An Agent4 table-only row has no structure Node to select; open
             # its page so the drawing and the reviewed table stay inspectable.
@@ -1282,13 +1527,9 @@ class ElementRecognitionPage(WorkflowStagePage):
         )
         options: list[tuple[int, str]] = []
         if self._result is not None:
-            options = [
-                (page.page_number, page.inv_name) for page in self._result.pages
-            ]
+            options = [(page.page_number, page.inv_name) for page in self._result.pages]
         elif self._request is not None:
-            options = [
-                (page.page_number, "") for page in self._request.pages
-            ]
+            options = [(page.page_number, "") for page in self._request.pages]
 
         # Rebuilding the combo on every publish flashes the popup and re-runs
         # the translation lookup; only a changed option list needs it.
@@ -1309,10 +1550,7 @@ class ElementRecognitionPage(WorkflowStagePage):
                 self.page_combo.addItem(label, page_number)
             self.page_combo.blockSignals(False)
         preferred_index = self.page_combo.findData(current_page)
-        if (
-            preferred_index >= 0
-            and preferred_index != self.page_combo.currentIndex()
-        ):
+        if preferred_index >= 0 and preferred_index != self.page_combo.currentIndex():
             self.page_combo.blockSignals(True)
             self.page_combo.setCurrentIndex(preferred_index)
             self.page_combo.blockSignals(False)
@@ -1347,7 +1585,19 @@ class ElementRecognitionPage(WorkflowStagePage):
                 None,
             )
             image = request_page.png_bytes if request_page is not None else b""
-        self.canvas.show_page(image, page)
+        box_matches = {
+            box.recognition_id: box.cab_match
+            for inv in self._tree.invs
+            for cluster in inv.clusters
+            for box in cluster.boxes
+            if box.cab_match is not None
+        }
+        self.canvas.show_page(
+            image,
+            page,
+            scale=self._scale_for_page(page_number),
+            box_matches=box_matches,
+        )
         self._populate_table_rows(page)
         current = self.structure_tree.currentItem()
         entity_id = current.data(0, _ENTITY_ROLE) if current is not None else ""
@@ -1363,7 +1613,7 @@ class ElementRecognitionPage(WorkflowStagePage):
         selected_key = None
         selected_item = self.issues.currentItem()
         if selected_item is not None:
-            selected_key = selected_item.data(_ISSUE_KEY_ROLE)
+            selected_key = selected_item.data(0, _ISSUE_KEY_ROLE)
         scroll = self.issues.verticalScrollBar().value()
         self.issues.clear()
         if self._result is None:
@@ -1373,57 +1623,35 @@ class ElementRecognitionPage(WorkflowStagePage):
             self.issues_button.hide()
             self.issues_dialog.hide()
             return
-        unique_issues = self._result.all_issues
-
-        self._issue_total = len(unique_issues)
-        active_issues = [
-            issue
-            for issue in unique_issues
-            if self._issue_key(issue) not in self._muted_issue_keys
-        ]
-        muted_issues = [
-            issue
-            for issue in unique_issues
-            if self._issue_key(issue) in self._muted_issue_keys
-        ]
-        # The button counts only issues the user still cares about; search
-        # narrows the list but never the counter.
-        self._issue_count = len(active_issues)
+        groups = build_issue_groups(self._result.all_issues)
+        self._issue_total = sum(group.observation_count for group in groups)
+        self._issue_count = sum(
+            self._issue_key(group.root) not in self._muted_issue_keys
+            for group in groups
+        )
+        groups = sorted(
+            groups,
+            key=lambda group: self._issue_key(group.root) in self._muted_issue_keys,
+        )
         query = self._issue_query.casefold()
-        if query:
-            active_issues = [
-                issue
-                for issue in active_issues
-                if query in self._issue_search_text(issue)
+        for group in groups:
+            root_matches = not query or query in self._issue_search_text(group.root)
+            matching_derived = [
+                issue for issue in group.derived
+                if not query or query in self._issue_search_text(issue)
             ]
-            muted_issues = [
-                issue
-                for issue in muted_issues
-                if query in self._issue_search_text(issue)
-            ]
-
-        selected_page = self._selected_issue_page()
-        relevant = [
-            issue
-            for issue in active_issues
-            if selected_page is not None and issue.page_number == selected_page
-        ]
-        other = [issue for issue in active_issues if issue not in relevant]
-        relevant.sort(key=self._issue_sort_key)
-        other.sort(key=self._issue_sort_key)
-        muted_issues.sort(key=self._issue_sort_key)
-        self._add_issue_items(relevant)
-        self._add_issue_items(other)
-        # Muted issues sink below every active issue so the muted state is
-        # not just a color change.
-        self._add_issue_items(muted_issues)
+            if not root_matches and not matching_derived:
+                continue
+            root_item = self._add_issue_item(group.root, derived_count=len(group.derived))
+            if self.show_derived_checkbox.isChecked():
+                for issue in (group.derived if root_matches else matching_derived):
+                    self._add_issue_item(issue, parent=root_item)
+                root_item.setExpanded(True)
         if selected_key is not None:
-            for row in range(self.issues.count()):
-                item = self.issues.item(row)
-                if item.data(_ISSUE_KEY_ROLE) == selected_key:
+            for item in QTreeWidgetItemIteratorCompat(self.issues):
+                if item.data(0, _ISSUE_KEY_ROLE) == selected_key:
                     self.issues.setCurrentItem(item)
                     break
-        self.issues.set_divider_before_row(len(relevant) if relevant and other else None)
         self.issues.verticalScrollBar().setValue(scroll)
         self.issues_button.setVisible(self._issue_total > 0)
         self._update_issue_button_text()
@@ -1437,38 +1665,14 @@ class ElementRecognitionPage(WorkflowStagePage):
             self._issue_query = ""
             self._populate_issues()
 
-    def _selected_issue_page(self) -> int | None:
-        current = self.structure_tree.currentItem()
-        if current is None or self._result is None:
-            return None
-        path_data = current.data(0, _PATH_ROLE)
-        if path_data is not None:
-            value = self._draft_at(tuple(path_data))
-            if value is not None:
-                page_number = getattr(
-                    getattr(value, "source", None), "page_number", None
-                )
-                if page_number is None:
-                    page_number = getattr(value, "page", None)
-                if page_number is not None:
-                    return int(page_number)
-        entity_id = str(current.data(0, _ENTITY_ROLE) or "")
-        return next(
-            (
-                page.page_number
-                for page in self._result.pages
-                if any(
-                    detection.entity_id == entity_id
-                    for detection in page.detections
-                )
-            ),
-            None,
-        )
-
     def _issue_search_text(self, issue: RecognitionIssue) -> str:
-        severity = tr(
-            f"ai_statistics.element_recognition.severity.{issue.severity.value}",
-            issue.severity.value,
+        level = tr(
+            f"ai_statistics.element_recognition.level.{issue.level.value}",
+            issue.level.value,
+        )
+        stage = tr(
+            f"ai_statistics.element_recognition.stage.{issue.stage.value}",
+            issue.stage.value,
         )
         page_label = (
             tr(
@@ -1483,8 +1687,10 @@ class ElementRecognitionPage(WorkflowStagePage):
                 issue.code,
                 issue.message,
                 format_issue_message(issue, tr),
-                issue.severity.value,
-                severity,
+                issue.level.value,
+                level,
+                issue.stage.value,
+                stage,
                 page_label,
                 str(issue.page_number or ""),
                 issue.entity_id,
@@ -1492,76 +1698,69 @@ class ElementRecognitionPage(WorkflowStagePage):
         ).casefold()
 
     @staticmethod
-    def _issue_sort_key(issue: RecognitionIssue) -> tuple[object, ...]:
-        severity_rank = 0 if issue.severity.value == "error" else 1
-        return (
-            severity_rank,
-            issue.page_number if issue.page_number is not None else 10**9,
-            issue.code.casefold(),
-            issue.message.casefold(),
-        )
-
-    @staticmethod
     def _issue_key(issue: RecognitionIssue) -> tuple[object, ...]:
         """Return the identity that one issue keeps across publications."""
 
         return issue.key
 
-    def _add_issue_items(self, issues: list[RecognitionIssue]) -> None:
-        for issue in issues:
-            severity = tr(
-                f"ai_statistics.element_recognition.severity.{issue.severity.value}",
-                issue.severity.value,
+    def _add_issue_item(
+        self,
+        issue: RecognitionIssue,
+        parent: QTreeWidgetItem | None = None,
+        *,
+        derived_count: int = 0,
+    ) -> QTreeWidgetItem:
+        level = tr(
+            f"ai_statistics.element_recognition.level.{issue.level.value}",
+            issue.level.value,
+        )
+        stage = tr(
+            f"ai_statistics.element_recognition.stage.{issue.stage.value}",
+            issue.stage.value,
+        )
+        page_label = (
+            tr(
+                "ai_statistics.element_recognition.page_label",
+                "Page {page}",
+            ).format(page=issue.page_number)
+            if issue.page_number is not None
+            else tr("ai_statistics.element_recognition.project_issue", "Project")
+        )
+        text = f"[{level}] {page_label} · {stage} · {format_issue_message(issue, tr)}"
+        if derived_count:
+            text += tr(
+                "ai_statistics.element_recognition.issue_derived_count",
+                " — {count} derived impacts",
+            ).format(count=derived_count)
+        item = QTreeWidgetItem(parent or self.issues, [text])
+        key = self._issue_key(issue)
+        muted = key in self._muted_issue_keys
+        item.setData(0, _ISSUE_ENTITY_ROLE, issue.entity_id)
+        item.setData(0, _ISSUE_PAGE_ROLE, issue.page_number)
+        item.setData(0, _ISSUE_LEVEL_ROLE, issue.level.value)
+        item.setData(0, _ISSUE_KEY_ROLE, key)
+        item.setData(0, _ISSUE_MUTED_ROLE, muted)
+        tooltip_parts = [
+            part for part in (issue.code, stage, page_label, issue.entity_id) if part
+        ]
+        if issue.cause_key is not None:
+            tooltip_parts.append(f"Caused by: {issue.cause_key}")
+        if muted:
+            tooltip_parts.append(
+                tr("ai_statistics.element_recognition.issue_muted", "Ignored")
             )
-            page_label = (
-                tr(
-                    "ai_statistics.element_recognition.page_label",
-                    "Page {page}",
-                ).format(page=issue.page_number)
-                if issue.page_number is not None
-                else tr(
-                    "ai_statistics.element_recognition.project_issue",
-                    "Project",
-                )
-            )
-            list_item = QListWidgetItem(
-                f"[{severity}] {page_label} · {format_issue_message(issue, tr)}"
-            )
-            key = self._issue_key(issue)
-            muted = key in self._muted_issue_keys
-            list_item.setData(_ISSUE_ENTITY_ROLE, issue.entity_id)
-            list_item.setData(_ISSUE_PAGE_ROLE, issue.page_number)
-            list_item.setData(_ISSUE_SEVERITY_ROLE, issue.severity.value)
-            list_item.setData(_ISSUE_KEY_ROLE, key)
-            list_item.setData(_ISSUE_MUTED_ROLE, muted)
-            tooltip_parts = [
-                part
-                for part in (issue.code, page_label, issue.entity_id)
-                if part
-            ]
-            if muted:
-                tooltip_parts.append(
-                    tr(
-                        "ai_statistics.element_recognition.issue_muted",
-                        "Ignored",
-                    )
-                )
-            list_item.setToolTip(" · ".join(tooltip_parts))
-            self.issues.addItem(list_item)
+        item.setToolTip(0, " · ".join(tooltip_parts))
+        return item
 
     def _capture_tree_state(
         self,
     ) -> tuple[tuple[int, ...] | None, str, set[tuple[int, ...]]]:
         current = self.structure_tree.currentItem()
         selected_path = (
-            tuple(current.data(0, _PATH_ROLE))
-            if current is not None
-            else None
+            tuple(current.data(0, _PATH_ROLE)) if current is not None else None
         )
         selected_entity = (
-            str(current.data(0, _ENTITY_ROLE) or "")
-            if current is not None
-            else ""
+            str(current.data(0, _ENTITY_ROLE) or "") if current is not None else ""
         )
         expanded = {
             tuple(item.data(0, _PATH_ROLE))
@@ -1592,7 +1791,9 @@ class ElementRecognitionPage(WorkflowStagePage):
         self.structure_tree.blockSignals(True)
         self.structure_tree.clear()
         for inv_index, inv in enumerate(self._tree.invs):
-            inv_item = self._tree_item(inv.name, "INV", (inv_index,), inv.recognition_id)
+            inv_item = self._tree_item(
+                inv.name, "INV", (inv_index,), inv.recognition_id
+            )
             self.structure_tree.addTopLevelItem(inv_item)
             for node_index, node in enumerate(inv.nodes):
                 node_item = self._tree_item(
@@ -1607,9 +1808,7 @@ class ElementRecognitionPage(WorkflowStagePage):
                         row.recognition_id,
                     )
                     node_item.addChild(row_item)
-            inv_item.setExpanded(
-                (inv_index,) in expanded_paths or not had_tree
-            )
+            inv_item.setExpanded((inv_index,) in expanded_paths or not had_tree)
             node_item_count = inv_item.childCount()
             for node_index in range(node_item_count):
                 node_item = inv_item.child(node_index)
@@ -1639,9 +1838,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             entry.length_str.strip()
             for entry in row.racking_entries
             if entry.length_str.strip()
-            and not _ZERO_OFFSET_RE.fullmatch(
-                entry.length_str.replace(" ", "")
-            )
+            and not _ZERO_OFFSET_RE.fullmatch(entry.length_str.replace(" ", ""))
         ]
         return f"{row.name} ({', '.join(offsets)})" if offsets else row.name
 
@@ -1671,32 +1868,41 @@ class ElementRecognitionPage(WorkflowStagePage):
         self,
         inv_name: str,
         recognition_id: str = "",
+        *,
+        page: int | None = None,
     ) -> QTreeWidgetItem | None:
         if recognition_id:
             item = self._item_for_entity(recognition_id)
             if item is not None:
                 return item
-        return next(
-            (
-                self.structure_tree.topLevelItem(index)
-                for index in range(self.structure_tree.topLevelItemCount())
-                if self.structure_tree.topLevelItem(index).text(0) == inv_name
-            ),
-            None,
-        )
+        for index, inv in enumerate(self._tree.invs):
+            if inv.name != inv_name:
+                continue
+            if page is not None:
+                inv_page = inv.page if inv.page is not None else inv.source.page_number
+                if inv_page != page:
+                    continue
+            return self.structure_tree.topLevelItem(index)
+        return None
 
-    def _node_item(self, inv_name: str, node_name: str) -> QTreeWidgetItem | None:
-        inv_item = self._inv_item(inv_name)
+    def _node_item(
+        self,
+        inv_name: str,
+        node_name: str,
+        *,
+        page: int | None = None,
+    ) -> QTreeWidgetItem | None:
+        inv_item = self._inv_item(inv_name, page=page)
         if inv_item is None:
             return None
-        return next(
-            (
-                inv_item.child(index)
-                for index in range(inv_item.childCount())
-                if inv_item.child(index).text(0) == node_name
-            ),
-            None,
-        )
+        for index in range(inv_item.childCount()):
+            item = inv_item.child(index)
+            if item.text(0) != node_name:
+                continue
+            node = self._object_at(tuple(item.data(0, _PATH_ROLE)))
+            if page is None or node.source.page_number in (None, page):
+                return item
+        return None
 
     def _page_number_for_inv(self, inv_name: str) -> int | None:
         if self._result is None:
@@ -1765,7 +1971,10 @@ class ElementRecognitionPage(WorkflowStagePage):
             return None
         return node.rows[path[2]]
 
-    def _replace_at(self, path: tuple[int, ...], value) -> None:
+    def _replace_at(
+        self, path: tuple[int, ...], value, *, manual_rows: bool = True, publish: bool = True,
+        rename_only: bool = False,
+    ) -> None:
         invs = list(self._tree.invs)
         if len(path) == 1:
             invs[path[0]] = value
@@ -1774,25 +1983,36 @@ class ElementRecognitionPage(WorkflowStagePage):
             nodes = list(inv.nodes)
             if len(path) == 2:
                 if isinstance(value, NodeDraft):
-                    value = self._with_tracker_summary(value)
+                    old = nodes[path[1]]
+                    if self._tree.project_type == "LYNX":
+                        manual = set(value.manual_fields)
+                        if value.special_row != old.special_row:
+                            manual.add("special_row")
+                        if manual_rows and value.rows != old.rows:
+                            manual.add("rows")
+                        value = replace(value, manual_fields=tuple(sorted(manual)))
+                    if not rename_only:
+                        value = self._with_tracker_summary(value)
                 nodes[path[1]] = value
             else:
                 node = nodes[path[1]]
                 rows = list(node.rows)
                 rows[path[2]] = value
-                nodes[path[1]] = self._with_tracker_summary(
-                    replace(node, rows=tuple(rows))
+                updated = replace(
+                    node,
+                    rows=tuple(rows),
+                    manual_fields=tuple(sorted(set(node.manual_fields) | {"rows"}))
+                    if self._tree.project_type == "LYNX"
+                    else node.manual_fields,
                 )
+                nodes[path[1]] = updated if rename_only else self._with_tracker_summary(updated)
             invs[path[0]] = replace(inv, nodes=tuple(nodes))
         self._tree = replace(self._tree, invs=tuple(invs))
-        self.review_changed.emit(self._tree)
+        if publish:
+            self.review_changed.emit(self._tree)
 
     def _tracker_definitions(self) -> tuple[TrackerDefinition, ...]:
-        return (
-            self._request.tracker_definitions
-            if self._request is not None
-            else ()
-        )
+        return self._request.tracker_definitions if self._request is not None else ()
 
     def _table_rows_for_node(
         self,
@@ -1819,13 +2039,9 @@ class ElementRecognitionPage(WorkflowStagePage):
                 ),
                 (),
             )
-        return tuple(
-            row
-            for page in self._result.pages
-            for row in page.table_rows
-        )
+        return tuple(row for page in self._result.pages for row in page.table_rows)
 
-    def _with_table_ocr_reference(self, node: NodeDraft) -> NodeDraft:
+    def _with_table_ocr_reference(self, node: NodeDraft, *, preserve_existing=True) -> NodeDraft:
         """Re-resolve the Node's OCR count after its name was edited.
 
         The table-recognition count is keyed by the Node name, so a manual
@@ -1838,12 +2054,12 @@ class ElementRecognitionPage(WorkflowStagePage):
             node.name,
             self._table_rows_for_node(node),
         )
-        if not present:
+        if not present and preserve_existing:
             return node
         return replace(
             node,
             ocr_string_count=count,
-            has_ocr_string_count=True,
+            has_ocr_string_count=present,
         )
 
     def _with_tracker_summary(self, node: NodeDraft) -> NodeDraft:
@@ -1856,10 +2072,12 @@ class ElementRecognitionPage(WorkflowStagePage):
         return replace(node, tracker_counts=tracker_counts)
 
     def _show_properties(self, current: QTreeWidgetItem | None, _previous=None) -> None:
-        self._populate_issues()
         path = self._selected_path()
+        self._sync_lynx_context(path)
         if path is None:
             self.property_stack.setCurrentWidget(self.property_empty)
+            self._scale_inv_index = None
+            self.canvas.show_cab_path()
             return
         value = self._object_at(path)
         self.property_stack.setCurrentWidget(self.property_scroll)
@@ -1878,9 +2096,10 @@ class ElementRecognitionPage(WorkflowStagePage):
         self._set_property_row_visible(self.name_edit, True)
         self._set_property_row_visible(self.orientation_combo, is_inv or is_node)
         self._set_property_row_visible(self.snap_step, is_inv or is_node)
+        self._set_property_row_visible(self.scale_row, is_inv)
         self._set_property_row_visible(self.node_strings, is_node)
         self._set_property_row_visible(self.tracker_counts, is_node)
-        self._set_property_row_visible(self.box_position, is_node)
+        self._set_property_row_visible(self.special_row, is_node)
         self.properties_form.setRowVisible(
             self.recalculate_button,
             is_inv or is_node,
@@ -1889,7 +2108,9 @@ class ElementRecognitionPage(WorkflowStagePage):
         orientation = _orientation_from_value(orientation_value)
         self.orientation_combo.setCurrentIndex(_ORIENTATIONS.index(orientation))
         self.snap_step.setValue(getattr(value, "offset_snap_step_strings", 1.0))
-        self.box_position.setEnabled(is_node)
+        self._scale_inv_index = path[0] if is_inv else None
+        self._show_inv_scale(value if is_inv else None)
+        self.special_row.setEnabled(is_node)
         string_count, tracker_counts = (
             summarize_node_rows(
                 value,
@@ -1905,7 +2126,7 @@ class ElementRecognitionPage(WorkflowStagePage):
                 for quantity in tracker_counts
             )
         )
-        self.box_position.setValue(getattr(value, "box_position", 0.0))
+        self.special_row.setValue(getattr(value, "special_row", 0.0))
         self._property_updating = False
         self.racking_table.setVisible(is_row)
         self._render_rackings(value if is_row else None)
@@ -1920,6 +2141,276 @@ class ElementRecognitionPage(WorkflowStagePage):
 
     def _set_property_row_visible(self, widget: QWidget, visible: bool) -> None:
         self.properties_form.setRowVisible(widget, visible)
+
+    def _scale_for_page(self, page_number: int | None) -> DrawingScale | None:
+        """Return the measured scale of one drawing page, if any."""
+
+        if page_number is None:
+            return None
+        return next(
+            (
+                scale
+                for scale in self._tree.page_scales
+                if scale.page_number == page_number
+            ),
+            None,
+        )
+
+    def _scale_for_inv(self, inv: InvDraft) -> DrawingScale | None:
+        """Return the scale recognized for the page this INV belongs to."""
+
+        return self._scale_for_page(self._inv_page_number(inv))
+
+    def _inv_page_number(self, inv: InvDraft | None) -> int | None:
+        """Return the page an INV owns, falling back to its source anchor.
+
+        A Node, Row or Box selection has no INV, so the property panel asks for
+        the page of None; that means "no page", not an error.
+        """
+
+        if inv is None:
+            return None
+        page_number = inv.page
+        if page_number is None:
+            page_number = getattr(inv.source, "page_number", None)
+        return page_number
+
+    def _page_for_number(self, page_number: int | None):
+        if page_number is None or self._result is None:
+            return None
+        return next(
+            (page for page in self._result.pages if page.page_number == page_number),
+            None,
+        )
+
+    def _page_pixels_per_inch(self, page_number, page) -> float | None:
+        """Return the rendered page PPI from the PDF page size, or None.
+
+        This is the only PPI source for a manual scale edit: there is no guessed
+        fallback, so a bare PNG cannot be converted to feet per inch.
+        """
+
+        if page is None or page_number is None:
+            return None
+        request = self._request
+        pdf_path = getattr(request, "pdf_path", "") if request is not None else ""
+        if not pdf_path:
+            return None
+        key = (pdf_path, page_number, page.image_width)
+        if key in self._page_ppi_cache:
+            return self._page_ppi_cache[key]
+        try:
+            from .....application.ai_statistics.pdf_rendering import (
+                page_pixels_per_inch,
+            )
+
+            value = page_pixels_per_inch(
+                pdf_path,
+                page_number - 1,
+                page.image_width,
+            )
+        except Exception:
+            # Unreadable PDF geometry is the same user-visible condition as a
+            # bare PNG: no trustworthy page PPI, so no guessed conversion.
+            value = None
+        self._page_ppi_cache[key] = value
+        return value
+
+    def _inv_page_has_pdf(self, inv: InvDraft | None) -> bool:
+        request = self._request
+        return bool(
+            inv is not None
+            and request is not None
+            and request.pdf_path
+            and self._inv_page_number(inv) is not None
+        )
+
+    def _show_scale_unavailable(self) -> None:
+        """Explain that ft/in needs a PDF page size instead of inventing a PPI."""
+
+        self.scale_edit.setText("")
+        self.scale_edit.setEnabled(False)
+        self._scale_shown = None
+        self.scale_badge.setVisible(True)
+        self.scale_badge.setText(
+            tr(
+                "ai_statistics.element_recognition.scale_no_page_size",
+                "No page size",
+            )
+        )
+        self.scale_edit.setToolTip(
+            tr(
+                "ai_statistics.element_recognition.scale_no_page_size_tooltip",
+                "Cannot show or edit ft per inch: this page has no PDF page size.",
+            )
+        )
+
+    def _show_inv_scale(self, inv) -> None:
+        """Fill the INV panel with the scale the recognizer measured.
+
+        The field reports feet per inch: the physical ratio the drawing prints.
+        ``feet_per_pixel`` and the page PPI remain stored, but neither value is
+        shown to the reviewer. Without a PDF page size no PPI exists, so the
+        field is disabled and says why instead of showing a guessed value.
+        """
+
+        if not isinstance(inv, InvDraft):
+            # Node/Row/Box selections hide the scale row; clearing the field
+            # keeps the previous INV's value from lingering behind it.
+            self.scale_edit.setText("")
+            self.scale_edit.setEnabled(False)
+            self.scale_edit.setToolTip("")
+            self.scale_badge.setVisible(False)
+            self._scale_shown = None
+            return
+        scale = self._scale_for_inv(inv)
+        if scale is not None and scale.pixels_per_inch is None:
+            self._show_scale_unavailable()
+            return
+        if scale is None and not self._inv_page_has_pdf(inv):
+            self._show_scale_unavailable()
+            return
+        self.scale_edit.setEnabled(True)
+        shown = _format_scale(scale)
+        self.scale_edit.setText(shown)
+        self._scale_shown = (
+            (self._scale_inv_index, shown)
+            if self._scale_inv_index is not None
+            else None
+        )
+        self.scale_badge.setVisible(scale is not None)
+        if scale is None:
+            self.scale_edit.setToolTip("")
+            return
+        self.scale_badge.setText(
+            tr("ai_statistics.element_recognition.scale_manual", "Manual")
+            if scale.source == "manual"
+            else tr("ai_statistics.element_recognition.scale_auto", "Auto")
+        )
+        self.scale_edit.setToolTip(
+            tr(
+                "ai_statistics.element_recognition.scale_tooltip",
+                "1 inch on the drawing = {feet_per_inch} ft",
+            ).format(feet_per_inch=shown)
+        )
+
+    def _record_scale_edit(self, text: str) -> None:
+        """Remember which INV the typed scale belongs to."""
+
+        if self._scale_inv_index is not None:
+            self._pending_scale_edit = (self._scale_inv_index, text)
+
+    def _restore_scale_field(self, index: int, inv: InvDraft) -> None:
+        """Repopulate the field only while its INV is still the displayed one."""
+
+        if self._scale_inv_index == index:
+            self._show_inv_scale(inv)
+
+    def _apply_inv_scale(self) -> None:
+        """Store a manual INV scale and re-measure the page's CAB lengths.
+
+        The reviewer types feet per inch; the stored field remains
+        ``feet_per_pixel``. The page PPI comes from the PDF page size (or the
+        recognized scale); a page without one reports an explicit error instead
+        of assuming a resolution.
+        """
+
+        if self._property_updating:
+            return
+        pending = self._pending_scale_edit
+        self._pending_scale_edit = None
+        if pending is not None:
+            index, text = pending[0], pending[1].strip()
+        else:
+            index, text = self._scale_inv_index, self.scale_edit.text().strip()
+        if index is None or index >= len(self._tree.invs):
+            return
+        inv = self._tree.invs[index]
+        current = self._scale_for_inv(inv)
+        if not text:
+            # An empty field keeps the recognized scale: clearing it would
+            # silently downgrade every CAB length on the page to unknown.
+            self._restore_scale_field(index, inv)
+            return
+        if self._scale_shown == (index, text):
+            # The field only ever shows a rounded scale, so leaving the
+            # displayed text untouched must not rewrite the measured value.
+            return
+        try:
+            value = float(text)
+        except ValueError:
+            value = 0.0
+        if not isfinite(value) or value <= 0:
+            QMessageBox.warning(
+                self,
+                tr("ai_statistics.element_recognition.scale", "Scale"),
+                tr(
+                    "ai_statistics.element_recognition.scale_invalid",
+                    "Scale must be a finite positive number of feet per inch.",
+                ),
+            )
+            self._restore_scale_field(index, inv)
+            return
+        page_number = self._inv_page_number(inv)
+        page = self._page_for_number(page_number)
+        current_values = (
+            current.to_scale_dict()
+            if current is not None and current.pixels_per_inch is not None
+            else None
+        )
+        pixels_per_inch = (
+            current_values["pixels_per_inch"]
+            if current_values is not None
+            else self._page_pixels_per_inch(page_number, page)
+        )
+        if pixels_per_inch is None:
+            QMessageBox.warning(
+                self,
+                tr("ai_statistics.element_recognition.scale", "Scale"),
+                tr(
+                    "ai_statistics.element_recognition.scale_no_page_size_tooltip",
+                    "Cannot show or edit ft per inch: this page has no PDF page size.",
+                ),
+            )
+            self._restore_scale_field(index, inv)
+            return
+        if current_values is not None and isclose(
+            current_values["feet_per_inch"], value, rel_tol=1e-10
+        ):
+            self._restore_scale_field(index, inv)
+            return
+        if page_number is None:
+            self._restore_scale_field(index, inv)
+            return
+        scale = DrawingScale(
+            page_number,
+            value / pixels_per_inch,
+            page.image_width if page is not None else 0,
+            page.image_height if page is not None else 0,
+            pixels_per_inch=pixels_per_inch,
+            source="manual",
+        )
+        scales = {item.page_number: item for item in self._tree.page_scales}
+        scales[page_number] = scale
+        self._tree = replace(
+            self._tree,
+            page_scales=tuple(scales[key] for key in sorted(scales)),
+        )
+        if (
+            self._tree.project_type == "LYNX"
+            and page is not None
+            and inv.clusters
+        ):
+            from .....application.ai_statistics.element_recognition.lynx_service import (
+                remeasure_lynx_inv,
+            )
+
+            invs = list(self._tree.invs)
+            invs[index] = remeasure_lynx_inv(
+                inv, page, scale, self._tracker_definitions()
+            )
+            self._tree = replace(self._tree, invs=tuple(invs))
+        self._publish_lynx_review()
 
     def _focus_entity_on_canvas(self, entity_id: str, value=None) -> None:
         page_number = None
@@ -1942,6 +2433,157 @@ class ElementRecognitionPage(WorkflowStagePage):
             if page_index >= 0 and page_index != self.page_combo.currentIndex():
                 self.page_combo.setCurrentIndex(page_index)
         self.canvas.select_entity(entity_id)
+        _node, related = self._lynx_relation(entity_id)
+        self.canvas.show_cab_path(
+            getattr(value, "cab_path", ()),
+            related,
+            internal=getattr(value, "cab_internal_path", ()),
+        )
+
+    def _sync_lynx_context(self, path=None):
+        if not hasattr(self, "detail_tabs"):
+            return
+        enabled = self._tree.project_type == "LYNX"
+        self.detail_tabs.setTabVisible(1, enabled)
+        self.detail_tabs.setTabVisible(2, enabled)
+        if path is None:
+            path = self._selected_path()
+        inv = (
+            self._tree.invs[path[0]]
+            if enabled and path and path[0] < len(self._tree.invs)
+            else None
+        )
+        self.lynx_relations.set_context(path[0] if inv else -1, inv)
+        node = (
+            inv.nodes[path[1]]
+            if inv and len(path) > 1 and path[1] < len(inv.nodes)
+            else None
+        )
+        # The page scale is INV data now: the CAB editor only shows the
+        # measured fields of the selected Node.
+        self.cab_editor.set_context(node)
+
+    def _focus_lynx_entity(self, entity_id):
+        self._select_entity_in_tree(entity_id)
+
+    def _apply_lynx_relations(self, inv_index, clusters, mapping):
+        from .....application.ai_statistics.element_recognition.lynx_service import (
+            remeasure_lynx_inv,
+        )
+
+        inv = self._tree.invs[inv_index]
+        lookup = {
+            box.recognition_id: (cluster, box)
+            for cluster in clusters
+            for box in cluster.boxes
+        }
+        nodes = []
+        for index, node in enumerate(inv.nodes):
+            box_id = next((box_id for box_id, ni in mapping.items() if ni == index), "")
+            pair = lookup.get(box_id)
+            updates = {
+                "associated_box_id": box_id,
+                "associated_box": f"{pair[0].name}/{pair[1].name}" if pair else "",
+            }
+            if box_id != node.associated_box_id:
+                updates.update(
+                    cab_path=(),
+                    cab_internal_path=(),
+                    total_cab_length="",
+                    total_horizontal_cab_length="",
+                    total_vertical_cab_length="",
+                    rows_crossed=None,
+                    special_row=0.0,
+                    cab_status="manual" if pair and pair[1].manual else "pending",
+                    manual_fields=tuple(
+                        field for field in node.manual_fields if field == "rows"
+                    ),
+                )
+            nodes.append(replace(node, **updates))
+        inv = replace(inv, clusters=clusters, nodes=tuple(nodes))
+        page = (
+            next(
+                (page for page in self._result.pages if page.page_number == inv.page),
+                None,
+            )
+            if self._result
+            else None
+        )
+        scale = next(
+            (
+                scale
+                for scale in self._tree.page_scales
+                if scale.page_number == inv.page
+            ),
+            None,
+        )
+        if page:
+            inv = remeasure_lynx_inv(inv, page, scale, self._tracker_definitions())
+        invs = list(self._tree.invs)
+        invs[inv_index] = inv
+        self._tree = replace(self._tree, invs=tuple(invs))
+        self._publish_lynx_review()
+
+    def _apply_cab_edit(self, updates):
+        path = self._selected_path()
+        if not path or len(path) < 2:
+            return
+        invs = list(self._tree.invs)
+        inv = invs[path[0]]
+        nodes = list(inv.nodes)
+        nodes[path[1]] = replace(nodes[path[1]], **updates)
+        invs[path[0]] = replace(inv, nodes=tuple(nodes))
+        self._tree = replace(self._tree, invs=tuple(invs))
+        self._publish_lynx_review()
+
+    def _publish_lynx_review(self):
+        from .....application.ai_statistics.element_recognition.lynx_service import (
+            refresh_lynx_issues,
+        )
+
+        path = self._selected_path()
+        if self._result:
+            self._result = refresh_lynx_issues(
+                replace(self._result, reviewed_tree=self._tree),
+                self._tracker_definitions(),
+            )
+            self._tree = self._result.reviewed_tree
+            self.result_review_changed.emit(self._result)
+        self._render_tree(select_path=path)
+        self._show_selected_page()
+        self._sync_lynx_context(path)
+
+    def _remeasure_lynx_settings(self, target_node_ids=None):
+        """Threshold changes can switch between grouped and per-Tracker entries."""
+        if self._result is None or self._tree.project_type != "LYNX":
+            return False
+        definitions = self._tracker_definitions()
+        if not definitions:
+            return False
+        from .....application.ai_statistics.element_recognition.lynx_service import (
+            refresh_lynx_issues, remeasure_lynx_inv,
+        )
+
+        pages = {page.page_number: page for page in self._result.pages}
+        scales = {scale.page_number: scale for scale in self._tree.page_scales}
+        invs, changed = [], False
+        for inv in self._tree.invs:
+            page = pages.get(inv.page)
+            geometry_ids = {d.parent_id for d in page.detections if d.kind == "Tracker"} if page else set()
+            eligible = {node.recognition_id for node in inv.nodes
+                        if node.recognition_id in geometry_ids and "rows" not in node.manual_fields
+                        and (target_node_ids is None or node.recognition_id in target_node_ids)}
+            if eligible:
+                inv = remeasure_lynx_inv(inv, page, scales.get(inv.page), definitions,
+                                         target_node_ids=eligible)
+                changed = True
+            invs.append(inv)
+        if changed:
+            self._result = refresh_lynx_issues(replace(self._result, reviewed_tree=replace(
+                self._tree, invs=tuple(invs))), definitions)
+            self._tree = self._result.reviewed_tree
+            self.result_review_changed.emit(self._result)
+        return changed
 
     def _rename_item(self, item: QTreeWidgetItem, column: int) -> None:
         if self._tree_updating or column != 0:
@@ -1954,11 +2596,37 @@ class ElementRecognitionPage(WorkflowStagePage):
             suffix = label[len(value.name) :]
             if suffix and name.endswith(suffix):
                 name = name[: -len(suffix)].strip()
-        updated = replace(value, name=name or value.name)
-        if isinstance(updated, NodeDraft) and updated.name != value.name:
-            updated = self._with_table_ocr_reference(updated)
-        self._replace_at(path, updated)
-        self._render_tree(path)
+        self._commit_rename(path, name or value.name)
+
+    def _commit_rename(self, path, name):
+        value = self._object_at(path)
+        if name != value.name:
+            updated = replace(value, name=name)
+            if isinstance(updated, NodeDraft):
+                updated = self._with_table_ocr_reference(updated, preserve_existing=False)
+            before = self._tree
+            self._renaming = True
+            try:
+                self._replace_at(path, updated, publish=False, rename_only=True)
+                if self._submit_rename is None:
+                    self.review_changed.emit(self._tree)
+                else:
+                    self._submit_rename(self._tree, expected_tree=before)
+            except RuntimeError as exc:
+                self._tree = before
+                QMessageBox.warning(self, "Agent3", str(exc))
+            finally:
+                self._renaming = False
+        value = self._object_at(path)
+        item = self._item_for_path(path)
+        if item is not None:
+            with QSignalBlocker(self.structure_tree):
+                item.setText(0, self._row_tree_label(value) if isinstance(value, RowDraft) else value.name)
+        selected = self._selected_path()
+        if selected == path:
+            self.name_edit.setText(value.name)
+        if selected and selected[0] == path[0] and self._tree.project_type == "LYNX":
+            self._sync_lynx_context(selected)
 
     def _apply_properties(self) -> None:
         if self._property_updating:
@@ -1974,9 +2642,14 @@ class ElementRecognitionPage(WorkflowStagePage):
             # edit re-resolves that reference by name but must not rewrite the
             # row-derived totals.
             changes.update(
-                box_position=self.box_position.value(),
+                special_row=self.special_row.value(),
             )
         updated = replace(value, **changes)
+        if updated == value:
+            return
+        if updated == replace(value, name=changes["name"]):
+            self._commit_rename(path, changes["name"])
+            return
         if isinstance(updated, NodeDraft) and updated.name != value.name:
             updated = self._with_table_ocr_reference(updated)
         self._replace_at(path, updated)
@@ -1989,11 +2662,15 @@ class ElementRecognitionPage(WorkflowStagePage):
         orientation = self.orientation_combo.currentData()
         snap_step = self.snap_step.value()
         value = self._object_at(path)
+        lynx = self._tree.project_type == "LYNX"
+        updated_result = None
+        target_node_ids = ({value.recognition_id} if isinstance(value, NodeDraft)
+                           else {node.recognition_id for node in value.nodes})
         if isinstance(value, NodeDraft):
             pending = replace(
                 value,
                 name=self.name_edit.text().strip() or value.name,
-                box_position=self.box_position.value(),
+                special_row=self.special_row.value(),
             )
             # Keep the full Agent3 result synchronized with edits made in the
             # tree. A renamed Node re-resolves this page's reviewed string
@@ -2003,7 +2680,6 @@ class ElementRecognitionPage(WorkflowStagePage):
             # derives from them). Limit the rebuild to the current Node so
             # Apply never overwrites manual work on its siblings.
             rebuilt = pending
-            updated_result = None
             page_number = pending.source.page_number
             if (
                 self._result is not None
@@ -2035,17 +2711,15 @@ class ElementRecognitionPage(WorkflowStagePage):
                         page_result.table_rows,
                         target_node_id=pending.recognition_id,
                     )
-                    rebuilt = updated_result.reviewed_tree.invs[path[0]].nodes[
-                        path[1]
-                    ]
+                    rebuilt = updated_result.reviewed_tree.invs[path[0]].nodes[path[1]]
             rebuilt = recalculate_node(
-                replace(rebuilt, box_position=pending.box_position),
+                replace(rebuilt, special_row=pending.special_row),
                 orientation,
                 snap_step,
                 tracker_definitions=self._tracker_definitions(),
             )
             rebuilt = self._with_table_ocr_reference(rebuilt)
-            self._replace_at(path, rebuilt)
+            self._replace_at(path, rebuilt, manual_rows=False, publish=not lynx)
             if updated_result is not None:
                 self._result = replace(updated_result, reviewed_tree=self._tree)
         else:
@@ -2069,7 +2743,13 @@ class ElementRecognitionPage(WorkflowStagePage):
                 inherits_panel_orientation=False,
                 inherits_offset_snap_step=False,
             )
-            self._replace_at(path, updated)
+            self._replace_at(path, updated, publish=not lynx)
+        if lynx and not self._remeasure_lynx_settings(target_node_ids):
+            if updated_result is not None:
+                self.result_review_changed.emit(self._result)
+            else:
+                self.review_changed.emit(self._tree)
+        if isinstance(value, InvDraft):
             self.inv_settings_changed.emit(
                 updated.name,
                 orientation,
@@ -2137,7 +2817,8 @@ class ElementRecognitionPage(WorkflowStagePage):
                     )
                 )
             self._tree = replace(self._tree, invs=tuple(invs))
-            self.review_changed.emit(self._tree)
+            if not self._remeasure_lynx_settings():
+                self.review_changed.emit(self._tree)
             self._render_tree()
         self.project_settings_changed.emit(orientation, snap_step)
 
@@ -2170,7 +2851,11 @@ class ElementRecognitionPage(WorkflowStagePage):
             )
         self._replace_at(
             path,
-            replace(row, racking_entries=tuple(entries), rackings=tuple(e.rackings for e in entries)),
+            replace(
+                row,
+                racking_entries=tuple(entries),
+                rackings=tuple(e.rackings for e in entries),
+            ),
         )
         self._render_tree(path)
 
@@ -2290,6 +2975,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             return replace(
                 value,
                 page=None,
+                clusters=(),
                 recognition_id="",
                 source=SourceReference(),
                 nodes=tuple(
@@ -2302,6 +2988,11 @@ class ElementRecognitionPage(WorkflowStagePage):
                 recognition_id="",
                 source=SourceReference(),
                 annotations=(),
+                associated_box="",
+                associated_box_id="",
+                cab_path=(),
+                cab_internal_path=(),
+                cab_status="manual",
                 ocr_string_count=0,
                 has_ocr_string_count=False,
                 rows=tuple(
@@ -2359,9 +3050,7 @@ class ElementRecognitionPage(WorkflowStagePage):
                 return
             selected_paths = self._selected_sibling_paths()
             if len(selected_paths) >= 2:
-                sort_menu = menu.addMenu(
-                    tr("ordering.sort", "Sort")
-                )
+                sort_menu = menu.addMenu(tr("ordering.sort", "Sort"))
                 sort_menu.addAction(
                     tr("ordering.ascending", "Ascending"),
                     lambda: self._sort_selected(False),
@@ -2453,24 +3142,23 @@ class ElementRecognitionPage(WorkflowStagePage):
         path = self._selected_path()
         if path is None:
             return
-        if QMessageBox.question(
-            self,
-            tr("ai_statistics.element_recognition.delete", "Delete"),
-            tr(
-                "ai_statistics.element_recognition.delete_confirm",
-                "Delete the selected branch?",
-            ),
-        ) != QMessageBox.StandardButton.Yes:
+        if (
+            QMessageBox.question(
+                self,
+                tr("ai_statistics.element_recognition.delete", "Delete"),
+                tr(
+                    "ai_statistics.element_recognition.delete_confirm",
+                    "Delete the selected branch?",
+                ),
+            )
+            != QMessageBox.StandardButton.Yes
+        ):
             return
         invs = list(self._tree.invs)
         fallback: tuple[int, ...] | None
         if len(path) == 1:
             del invs[path[0]]
-            fallback = (
-                (min(path[0], len(invs) - 1),)
-                if invs
-                else None
-            )
+            fallback = (min(path[0], len(invs) - 1),) if invs else None
         elif len(path) == 2:
             inv = invs[path[0]]
             nodes = list(inv.nodes)
@@ -2483,9 +3171,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             node = nodes[path[1]]
             rows = list(node.rows)
             del rows[path[2]]
-            nodes[path[1]] = self._with_tracker_summary(
-                replace(node, rows=tuple(rows))
-            )
+            nodes[path[1]] = self._with_tracker_summary(replace(node, rows=tuple(rows)))
             invs[path[0]] = replace(inv, nodes=tuple(nodes))
             fallback = path[:2]
         self._tree = replace(self._tree, invs=tuple(invs))
@@ -2526,8 +3212,29 @@ class ElementRecognitionPage(WorkflowStagePage):
         new_path = (*path[:-1], target)
         self._render_tree(new_path)
 
+    def _lynx_relation(self, entity_id):
+        if self._tree.project_type != "LYNX":
+            return None, ()
+        detections = [d for page in self._result.pages for d in page.detections] if self._result else []
+        detection = next((d for d in detections if d.entity_id == entity_id),None)
+        box_ids = {box.recognition_id for inv in self._tree.invs
+                   for cluster in inv.clusters for box in cluster.boxes}
+        box_id = (detection.parent_id if detection and detection.kind == "Label"
+                  else entity_id if entity_id in box_ids or detection and detection.kind == "Box" else "")
+        node = next((node for inv in self._tree.invs for node in inv.nodes
+                     if node.recognition_id == entity_id or box_id and node.associated_box_id == box_id),None)
+        if node:
+            box_id = node.associated_box_id
+        if not box_id:
+            return node, ()
+        labels = [d.entity_id for d in detections if d.kind == "Label" and d.parent_id == box_id]
+        return node, (*((node.recognition_id,) if node else ()),box_id,*labels)
+
     def _select_entity_in_tree(self, entity_id: str) -> None:
         original_entity_id = entity_id
+        node, related = self._lynx_relation(entity_id)
+        if node:
+            entity_id = node.recognition_id
         if self._result is not None:
             page = next(
                 (
@@ -2542,11 +3249,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             )
             detection = (
                 next(
-                    (
-                        item
-                        for item in page.detections
-                        if item.entity_id == entity_id
-                    ),
+                    (item for item in page.detections if item.entity_id == entity_id),
                     None,
                 )
                 if page is not None
@@ -2561,15 +3264,28 @@ class ElementRecognitionPage(WorkflowStagePage):
         item = self._item_for_entity(entity_id)
         if item is not None:
             self.structure_tree.setCurrentItem(item)
-            self.canvas.select_entity(original_entity_id)
+        elif related:
+            self.structure_tree.setCurrentItem(None)
+        self.canvas.select_entity(original_entity_id, related=related)
+        self.canvas.show_cab_path(
+            node.cab_path if node else (), related,
+            internal=node.cab_internal_path if node else (),
+        )
 
     def _show_issue_context_menu(self, position) -> None:
         item = self.issues.itemAt(position)
         if item is None:
             return
-        key = item.data(_ISSUE_KEY_ROLE)
+        key = item.data(0, _ISSUE_KEY_ROLE)
         muted = key in self._muted_issue_keys
         menu = QMenu(self.issues)
+        copy_action = menu.addAction(
+            tr(
+                "ai_statistics.element_recognition.issue_copy",
+                "Copy This Issue",
+            )
+        )
+        menu.addSeparator()
         action = menu.addAction(
             tr(
                 "ai_statistics.element_recognition.issue_restore",
@@ -2585,8 +3301,24 @@ class ElementRecognitionPage(WorkflowStagePage):
             menu,
             self.issues.viewport().mapToGlobal(position),
         )
-        if chosen is action:
+        if chosen is copy_action:
+            self._copy_issue(item)
+        elif chosen is action:
             self._set_issue_muted(key, muted=not muted)
+
+    def _copy_issue(self, item: QTreeWidgetItem) -> None:
+        """Copy an issue as text other people can read and trace.
+
+        The message line and the tooltip are exactly what the user sees,
+        so the clipboard never exposes data the list hides. The tooltip
+        adds the problem code, page and entity that locate the issue.
+        """
+
+        lines = [item.text(0)]
+        details = item.toolTip(0)
+        if details:
+            lines.append(details)
+        QApplication.clipboard().setText("\n".join(lines))
 
     def _set_issue_muted(
         self,
@@ -2601,24 +3333,29 @@ class ElementRecognitionPage(WorkflowStagePage):
         self._populate_issues()
 
     def _select_issue(self, item) -> None:
-        entity_id = item.data(_ISSUE_ENTITY_ROLE)
-        page_number = item.data(_ISSUE_PAGE_ROLE)
+        entity_id = item.data(0, _ISSUE_ENTITY_ROLE)
+        page_number = item.data(0, _ISSUE_PAGE_ROLE)
         if page_number is not None:
             page_index = self.page_combo.findData(page_number)
             if page_index >= 0:
                 self.page_combo.setCurrentIndex(page_index)
         if entity_id:
             self._select_entity_in_tree(str(entity_id))
-            self.canvas.select_entity(str(entity_id))
         # Tree/page synchronization may rebuild the issue list. Restore input
         # focus to the dialog so the first click remains visibly selected and
         # keyboard navigation continues here.
         self.issues.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def retranslate(self) -> None:
-        self.fit_button.setText(
-            tr("ai_statistics.element_recognition.fit", "Fit")
-        )
+        if hasattr(self, "detail_tabs"):
+            self.detail_tabs.setTabText(
+                0, lynx_text("node_properties", "Node Properties")
+            )
+            self.detail_tabs.setTabText(1, lynx_text("relation", "Node–Box Relation"))
+            self.detail_tabs.setTabText(2, lynx_text("cab_route", "CAB Route"))
+            self.lynx_relations.retranslate()
+            self.cab_editor.retranslate()
+        self.fit_button.setText(tr("ai_statistics.element_recognition.fit", "Fit"))
         self.settings_button.setText(
             tr("ai_statistics.element_recognition.settings", "Settings")
         )
@@ -2641,6 +3378,7 @@ class ElementRecognitionPage(WorkflowStagePage):
                     "ai_statistics.element_recognition.table_strings",
                     "Strings",
                 ),
+                tr("ai_statistics.element_recognition.table_cable_type", "Cable Type"),
             )
         )
         self.table_add_button.setText(
@@ -2680,6 +3418,12 @@ class ElementRecognitionPage(WorkflowStagePage):
             tr(
                 "ai_statistics.element_recognition.issue_search_button",
                 "Search",
+            )
+        )
+        self.show_derived_checkbox.setText(
+            tr(
+                "ai_statistics.element_recognition.show_derived",
+                "Show derived impacts",
             )
         )
         self.structure_tree.setHeaderLabel(
@@ -2743,6 +3487,12 @@ class ElementRecognitionPage(WorkflowStagePage):
                 "Offset step (strings)",
             )
         )
+        self.property_labels["scale"].setText(
+            tr(
+                "ai_statistics.element_recognition.scale",
+                "Scale (ft per inch)",
+            )
+        )
         self.property_labels["strings"].setText(
             tr(
                 "ai_statistics.element_recognition.node_string_count",
@@ -2756,7 +3506,7 @@ class ElementRecognitionPage(WorkflowStagePage):
             )
         )
         self.property_labels["box"].setText(
-            tr("ai_statistics.element_recognition.box_position", "Box position")
+            tr("ai_statistics.element_recognition.special_row", "Box position")
         )
         self.tracker_counts.setPlaceholderText(
             tr(
@@ -2790,6 +3540,11 @@ class ElementRecognitionPage(WorkflowStagePage):
         if self.structure_tree.currentItem() is not None:
             self._show_properties(self.structure_tree.currentItem())
         self._update_issue_button_text()
+        # The scale box label is drawn on the canvas; relabel it in place so a
+        # language switch does not require rebuilding the page scene.
+        self.canvas.update_scale_label(
+            self._scale_for_page(self.page_combo.currentData())
+        )
         self.retranslate_confirm()
 
     def _update_issue_button_text(self) -> None:

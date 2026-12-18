@@ -9,6 +9,13 @@ any other content is kept as plain text.
 
 from __future__ import annotations
 
+from ...llm.deadline import recognition_deadline, request_timeout
+
+from count_and_design.application.config import (
+    OcrRuntimeConfig,
+)
+
+
 import base64
 from html.parser import HTMLParser
 import re
@@ -16,20 +23,14 @@ from typing import Any
 
 import requests
 
-from count_and_design.application.env import (
-    env_int,
-    env_str,
-    load_env_file,
-)
 from ..types import OcrResult, OcrServiceError
 
 
-DEFAULT_OCR_PROMPT = "Free OCR."
 # The model's context window (8192) is shared between the image/prompt input
 # and the generated output. Reserving the whole budget for output leaves no
 # room for the input and the server rejects the request (HTTP 400). Keep a
 # conservative output cap and allow overriding it via an env var.
-DEFAULT_OCR_MAX_TOKENS = 4096
+
 
 # Token ids for <td>/</td> in DeepSeek-OCR — whitelisted from the n-gram
 # repetition logits processor so large tables are not truncated.
@@ -44,22 +45,16 @@ class DeepSeekOcrService:
         base_url: str | None = None,
         model: str | None = None,
         prompt: str | None = None,
-        timeout: float = 120.0,
+        timeout: float | None = None,
     ) -> None:
-        load_env_file()
-        configured_url = base_url or env_str(
-            "COUNT_AND_DESIGN_OCR_BASE_URL", ""
-        )
+        _ocr_runtime_config = OcrRuntimeConfig.from_env()
+        timeout = _ocr_runtime_config.count_and_design_ocr_timeout if timeout is None else timeout
+        configured_url = base_url or _ocr_runtime_config.count_and_design_ocr_base_url
         self._base_url = configured_url.rstrip("/")
-        self._model = model or env_str("COUNT_AND_DESIGN_OCR_MODEL", "") or None
-        self._prompt = prompt or env_str(
-            "COUNT_AND_DESIGN_OCR_PROMPT", DEFAULT_OCR_PROMPT
-        )
-        self._api_key = env_str("COUNT_AND_DESIGN_OCR_API_KEY", "EMPTY")
-        self._max_tokens = env_int(
-            "COUNT_AND_DESIGN_OCR_MAX_TOKENS",
-            DEFAULT_OCR_MAX_TOKENS,
-        )
+        self._model = model or _ocr_runtime_config.count_and_design_ocr_model or None
+        self._prompt = prompt or _ocr_runtime_config.count_and_design_ocr_prompt
+        self._api_key = _ocr_runtime_config.count_and_design_ocr_api_key
+        self._max_tokens = _ocr_runtime_config.count_and_design_ocr_max_tokens
         self._timeout = timeout
 
     @property
@@ -77,7 +72,7 @@ class DeepSeekOcrService:
             response = requests.get(
                 f"{self._base_url}/models",
                 headers=self._auth_headers(),
-                timeout=self._timeout,
+                timeout=request_timeout(self._timeout),
             )
         except requests.RequestException as exc:
             raise OcrServiceError(
@@ -106,41 +101,42 @@ class DeepSeekOcrService:
 
     def recognize(self, image_bytes: bytes) -> OcrResult:
         """Recognize text/table content from a PNG screenshot."""
-        if not image_bytes:
-            raise OcrServiceError("No screenshot image was provided.")
-        if not self._base_url:
-            raise OcrServiceError(
-                "Missing required environment variable: "
-                "COUNT_AND_DESIGN_OCR_BASE_URL"
-            )
+        with recognition_deadline(self._timeout):
+            if not image_bytes:
+                raise OcrServiceError("No screenshot image was provided.")
+            if not self._base_url:
+                raise OcrServiceError(
+                    "Missing required environment variable: "
+                    "COUNT_AND_DESIGN_OCR_BASE_URL"
+                )
 
-        model = self._resolve_model()
-        data_uri = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
-        messages = [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": data_uri}},
-                    {"type": "text", "text": self._prompt},
-                ],
-            }
-        ]
+            model = self._resolve_model()
+            data_uri = "data:image/png;base64," + base64.b64encode(image_bytes).decode("ascii")
+            messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image_url", "image_url": {"url": data_uri}},
+                        {"type": "text", "text": self._prompt},
+                    ],
+                }
+            ]
 
-        # First attempt includes the raw-vLLM tuning fields that keep large
-        # tables from being truncated. A gateway that fronts multiple backends
-        # may reject unknown fields (400/422); if so, retry with a plain
-        # OpenAI-compatible body.
-        payload = self._post_chat(model, messages, with_vllm_extras=True)
-        if payload is None:
-            payload = self._post_chat(model, messages, with_vllm_extras=False)
-        if payload is None:
-            raise OcrServiceError("OCR server rejected the request.")
+            # First attempt includes the raw-vLLM tuning fields that keep large
+            # tables from being truncated. A gateway that fronts multiple backends
+            # may reject unknown fields (400/422); if so, retry with a plain
+            # OpenAI-compatible body.
+            payload = self._post_chat(model, messages, with_vllm_extras=True)
+            if payload is None:
+                payload = self._post_chat(model, messages, with_vllm_extras=False)
+            if payload is None:
+                raise OcrServiceError("OCR server rejected the request.")
 
-        content = self._extract_content(payload)
-        if not content:
-            raise OcrServiceError("OCR server response did not contain recognizable text.")
+            content = self._extract_content(payload)
+            if not content:
+                raise OcrServiceError("OCR server response did not contain recognizable text.")
 
-        return self._to_result(content, payload)
+            return self._to_result(content, payload)
 
     def _post_chat(
         self, model: str, messages: list[dict[str, Any]], *, with_vllm_extras: bool
@@ -170,7 +166,7 @@ class DeepSeekOcrService:
                 f"{self._base_url}/chat/completions",
                 json=body,
                 headers=self._auth_headers(),
-                timeout=self._timeout,
+                timeout=request_timeout(self._timeout),
             )
         except requests.RequestException as exc:
             raise OcrServiceError(f"OCR request failed: {exc}") from exc

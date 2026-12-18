@@ -26,6 +26,9 @@ _PAGE_TYPE_BY_CATEGORY = {
     "overall_site_layout": DrawingPageType.OVERALL_LAYOUT,
     "dc_collection_system_summary": DrawingPageType.OVERALL_LAYOUT,
     "summary_table": DrawingPageType.OVERALL_LAYOUT,
+    "typical_dc_wiring": DrawingPageType.TYPICAL_DC_WIRING,
+    "single_line_dc": DrawingPageType.TYPICAL_DC_WIRING,
+    "dc_single_line_diagram": DrawingPageType.TYPICAL_DC_WIRING,
 }
 
 
@@ -186,6 +189,23 @@ def bundled_category_index() -> dict[str, CategoryVectors]:
     """Load and cache the packaged category vector library."""
 
     return load_category_index()
+
+
+def category_index_for_eor(
+    library: Mapping[str, CategoryVectors], eor: str,
+) -> dict[str, CategoryVectors]:
+    """Select the uploaded EOR namespace; retain support for legacy libraries."""
+    namespace = eor.strip().upper()
+    if not namespace:
+        return dict(library)
+    if namespace not in {"REVAMP", "EVS"}:
+        raise CategoryVectorError(f"Unknown drawing EOR: {eor}")
+    if not any(name.startswith(("REVAMP+", "EVS+")) for name in library):
+        return dict(library)
+    selected = {name: vectors for name, vectors in library.items() if name.startswith(namespace + "+")}
+    if not selected:
+        raise CategoryVectorError(f"The category database has no {namespace} reference samples.")
+    return selected
 
 
 def score_categories(

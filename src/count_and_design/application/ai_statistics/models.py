@@ -14,11 +14,14 @@ import logging
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
-from typing import Any
+from typing import Any, TypeAlias
 
 from .info_recognition import OverallSiteExtraction
 
 from ..ai.types import BoundingBox
+from ...models.drawing_scale import DrawingScale
+from .cable_type import normalize_cable_type
+from .counts import Count, count_difference
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +77,7 @@ class DrawingPageType(Enum):
 
     ARRAY_LAYOUT = "Array Layout"
     OVERALL_LAYOUT = "Overall Layout"
+    TYPICAL_DC_WIRING = "Typical DC Wiring"
     OTHER = "Other"
 
 
@@ -204,15 +208,21 @@ class LazyPageImages(Mapping[int, bytes]):
                 if page_number in page_numbers
             }
 
-    def cache_page(self, page_number: int, image: bytes) -> None:
-        """Store an externally rendered page for later GUI/agent reuse."""
+    def cache_page(
+        self, page_number: int, image: bytes, *, replace_existing: bool = True
+    ) -> bytes:
+        """Store externally rendered bytes and return the shared cache entry."""
 
         if page_number not in self._page_numbers:
             raise KeyError(page_number)
         if not image:
             raise ValueError("Cached page image cannot be empty.")
         with self._lock:
-            self._cache[page_number] = image
+            cached = self._cache.get(page_number)
+            if cached is None or (replace_existing and cached != image):
+                self._cache[page_number] = image
+                return image
+            return cached
 
 
 @dataclass(frozen=True)
@@ -322,7 +332,7 @@ class TrackerOcrTotal:
     """Agent2 tracker total baseline row."""
 
     tracker_type: str
-    total: int
+    total: Count
     fields: tuple[OcrField, ...] = ()
 
 
@@ -372,11 +382,23 @@ class RowDraft:
 
 
 @dataclass(frozen=True)
+class AutoMetric:
+    """Auto-calculated or manual measurement (LYNX Plus Agent4 JSON)."""
+
+    value: float
+    is_auto: bool = False
+
+
+CabMeasurement: TypeAlias = str | AutoMetric
+
+
+@dataclass(frozen=True)
 class NodeDraft:
     """Agent3 draft CBX/LBD node."""
 
     name: str
     box_position: float = 0.0
+    special_row: float | str = 0.0
     rows: tuple[RowDraft, ...] = ()
     annotations: tuple[DetectionAnnotation, ...] = ()
     source: SourceReference = field(default_factory=SourceReference)
@@ -393,6 +415,46 @@ class NodeDraft:
     offset_snap_step_strings: float = 1.0
     inherits_panel_orientation: bool = True
     inherits_offset_snap_step: bool = True
+    associated_box: str = ""
+    associated_box_id: str = ""
+    # Compact Racking summary derived from the Rows, e.g. ``(2N+3S)*2``.
+    # Agent4 carries it into the table-export JSON; an explicit value is kept
+    # only as a fallback when the Rows no longer describe the original pattern.
+    product_type: str = ""
+    total_cab_length: CabMeasurement = ""
+    total_horizontal_cab_length: CabMeasurement = ""
+    total_vertical_cab_length: CabMeasurement = ""
+    rows_crossed: float | None = None
+    cab_path: tuple[tuple[float, float], ...] = ()
+    cab_status: str = "pending"
+    manual_fields: tuple[str, ...] = ()
+    cab_internal_path: tuple[tuple[float, float], ...] = ()
+    cable_type: str = ""
+
+    def __post_init__(self) -> None:
+        if self.cable_type:
+            object.__setattr__(self, "cable_type", normalize_cable_type(self.cable_type))
+
+
+@dataclass(frozen=True)
+class BoxDraft:
+    name: str
+    recognition_id: str
+    source: SourceReference = field(default_factory=SourceReference)
+    label: str = ""
+    label_bbox: BoundingBox | None = None
+    manual: bool = False
+    # Point on the CAB segment this Box was matched to, in page pixels. Kept on
+    # the draft so the review canvas can draw the match after any edit.
+    cab_match: tuple[float, float] | None = None
+
+
+@dataclass(frozen=True)
+class ClusterDraft:
+    name: str
+    recognition_id: str
+    boxes: tuple[BoxDraft, ...] = ()
+    source: SourceReference = field(default_factory=SourceReference)
 
 
 @dataclass(frozen=True)
@@ -410,6 +472,8 @@ class InvDraft:
     offset_snap_step_strings: float = 1.0
     inherits_panel_orientation: bool = True
     inherits_offset_snap_step: bool = True
+    clusters: tuple[ClusterDraft, ...] = ()
+    rtr_distance_ft: float | None = None
 
 
 @dataclass(frozen=True)
@@ -420,6 +484,8 @@ class ReviewedTree:
     invs: tuple[InvDraft, ...] = ()
     project_type: str = ""
     length_identifiers: tuple[OcrField, ...] = ()
+    page_scales: tuple[DrawingScale, ...] = ()
+    lynx_plus_layout_scale: LynxPlusLayoutScale | None = None
 
 
 @dataclass(frozen=True)
@@ -452,6 +518,8 @@ class ValidationNodeComparison:
     # Agent3 entity link kept through validation so Agent4 can jump back to
     # the exact Node even when names are duplicated or were edited.
     recognition_id: str = ""
+    # Row-derived Racking summary carried for Agent4's table export.
+    product_type: str = ""
 
     @property
     def diff(self) -> int:
@@ -491,12 +559,12 @@ class ValidationTrackerComparison:
 
     tracker_type: str
     structure_total: int
-    ocr_total: int
+    ocr_total: Count
     source: SourceReference = field(default_factory=SourceReference)
 
     @property
-    def diff(self) -> int:
-        return self.structure_total - self.ocr_total
+    def diff(self) -> Count:
+        return count_difference(self.structure_total, self.ocr_total)
 
     @property
     def passed(self) -> bool:
@@ -514,7 +582,7 @@ class ValidationReport:
     inv_comparisons: tuple[ValidationInvComparison, ...] = ()
     tracker_comparisons: tuple[ValidationTrackerComparison, ...] = ()
     calculated_grand_total: int = 0
-    ocr_grand_total: int = 0
+    ocr_grand_total: Count = 0
 
     @property
     def passed(self) -> bool:
@@ -544,6 +612,27 @@ class AIStatisticsActiveTask:
     step: str
     page_number: int | None = None
     detail: str = ""
+    fraction: float = 0.0
+
+
+PROJECT_TYPE_OPTIONS: tuple[str, ...] = (
+    "Harness or IBEX",
+    "LYNX Plus Cluster",
+)
+EOR_OPTIONS: tuple[str, ...] = ("Revamp", "EVS")
+
+
+@dataclass(frozen=True)
+class DrawingContext:
+    """Project Type and EOR chosen before a drawing PDF is uploaded.
+
+    Agent1, Agent2, and Agent4 read this from :class:`AIStatisticsSnapshot`.
+    Agent3 runs in a child process, so the same pair is copied onto
+    ``ElementRecognitionRequest`` before that process starts.
+    """
+
+    project_type: str = ""
+    eor: str = ""
 
 
 @dataclass(frozen=True)
@@ -569,6 +658,7 @@ class AIStatisticsSnapshot:
     page_classification: PageClassificationResult | None = None
     tracker_totals: tuple[TrackerOcrTotal, ...] = ()
     overall_site_extractions: tuple[OverallSiteExtraction, ...] = ()
+    overall_site_retry_pending: bool = False
     overall_site_orientation: str | None = None
     reviewed_tree: ReviewedTree | None = None
     validation_report: ValidationReport | None = None
@@ -586,3 +676,6 @@ class AIStatisticsSnapshot:
     information_progress_completed: int = 0
     information_progress_total: int = 0
     error_message: str = ""
+    drawing_context: DrawingContext = field(default_factory=DrawingContext)
+    drawing_context_requires_review: bool = False
+    execution_timeline: tuple[dict[str, Any], ...] = ()

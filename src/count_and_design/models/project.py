@@ -1,4 +1,5 @@
 from __future__ import annotations
+from .drawing_scale import DrawingScale
 
 from dataclasses import dataclass, field
 import json
@@ -41,6 +42,7 @@ class Project:
     pv_panels: list[PVPanelInfo] = field(default_factory=list)
     invs: list[Inv] = field(default_factory=list)
     data_fill_targets: list[DataFillTarget] = field(default_factory=list)
+    page_scales: list[DrawingScale] = field(default_factory=list)
     identifier_registry: IdentifierRegistry | None = field(
         default=None, repr=False, compare=False
     )
@@ -117,7 +119,7 @@ class Project:
         for inv in self.invs:
             lengths.append(inv.racking_pitch)
             for node in inv.nodes:
-                lengths.extend([node.racking_pitch, node.cluster_length])
+                lengths.extend([node.racking_pitch, node.total_cab_length, node.total_horizontal_cab_length, node.total_vertical_cab_length])
                 for row in node.rows:
                     for entry in row.racking_entries:
                         lengths.append(entry.offset)
@@ -139,12 +141,13 @@ class Project:
         from .. import __version__
 
         return {
-            "schema_version": 2,
+            "schema_version": 3,
             "app_version": __version__,
             "name": self.name,
             "address": self.address,
             "client_name": self.client_name,
             "project_type": self.project_type,
+            "page_scales": [scale.to_dict() for scale in self.page_scales],
             "length_identifiers": [item.to_dict() for item in self.length_identifiers],
             "rackings_list": [item.to_dict() for item in self.rackings_list],
             "product_presets": [item.to_dict() for item in self.product_presets],
@@ -162,7 +165,7 @@ class Project:
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> "Project":
         schema_version = data.get("schema_version")
-        if schema_version is not None and schema_version not in {1, 2}:
+        if schema_version is not None and schema_version not in {1, 2, 3}:
             raise ValueError(
                 f"Unsupported project schema version: {schema_version}. "
                 "Please upgrade Count and Design to open this file."
@@ -184,6 +187,7 @@ class Project:
             # Migrate saves produced while the UI showed IBEX without writing
             # that visual default into the model.
             project_type=str(data.get("project_type") or "IBEX"),
+            page_scales=[DrawingScale.from_dict(item) for item in data.get("page_scales", [])],
             length_identifiers=identifiers,
             identifier_registry=registry,
             rackings_list=[

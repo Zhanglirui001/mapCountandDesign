@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import RenderConfig
+
 import ctypes
 from dataclasses import dataclass
 from io import BytesIO
@@ -19,12 +21,6 @@ from PIL import Image
 # PDFium address space, so they can safely render in parallel.
 _RENDER_LOCK = Lock()
 _WORKER_DOCUMENT: pdfium.PdfDocument | None = None
-
-THUMBNAIL_WIDTH = 320
-PAGE_RENDER_WIDTH = 6000
-PAGE_RENDER_HEIGHT = 9000
-CLASSIFICATION_MAX_SIZE = 1080
-CLASSIFICATION_HEIGHT = 720
 
 
 @dataclass(frozen=True)
@@ -75,9 +71,40 @@ def pdf_page_count(path: str | Path) -> int:
         raise PdfRenderingError(f"Unable to open PDF: {exc}") from exc
 
 
+def page_pixels_per_inch(
+    path: str | Path,
+    page_index: int,
+    rendered_width: int,
+) -> float | None:
+    """Return the rendered pixels per physical PDF inch of one page.
+
+    The physical width comes from the PDF page itself, so the result is the
+    true PPI of the rendered image. ``None`` means no PDF was supplied and the
+    caller must not guess one.
+    """
+
+    if not path or rendered_width <= 0:
+        return None
+    with _RENDER_LOCK:
+        document = pdfium.PdfDocument(str(path))
+        try:
+            page = document[page_index]
+            try:
+                width_points = page.get_width()
+            finally:
+                page.close()
+        finally:
+            document.close()
+    if not width_points or width_points <= 0:
+        return None
+    return float(rendered_width) * 72.0 / float(width_points)
+
+
 def initialize_pdf_render_worker(path: str) -> None:
     """Open one document per spawned renderer process."""
 
+    from .process_task import watch_parent
+    watch_parent()
     global _WORKER_DOCUMENT
     if _WORKER_DOCUMENT is not None:
         _WORKER_DOCUMENT.close()
@@ -86,11 +113,14 @@ def initialize_pdf_render_worker(path: str) -> None:
 
 def render_classification_page_worker(
     page_index: int,
-    classification_max_size: int = CLASSIFICATION_MAX_SIZE,
-    thumbnail_width: int = THUMBNAIL_WIDTH,
+    classification_max_size: int | None = None,
+    thumbnail_width: int | None = None,
 ) -> RenderedClassificationPage:
     """ProcessPool entry point; return only compact Agent1 assets."""
 
+    _render_config = RenderConfig.from_env()
+    classification_max_size = _render_config.render_classification_width if classification_max_size is None else classification_max_size
+    thumbnail_width = _render_config.render_thumbnail_width if thumbnail_width is None else thumbnail_width
     if _WORKER_DOCUMENT is None:
         raise PdfRenderingError("PDF render worker was not initialized.")
     return _render_classification_from_document(
@@ -103,8 +133,8 @@ def render_classification_page_worker(
 
 def render_high_resolution_page_worker(
     page_index: int,
-    width: int = PAGE_RENDER_WIDTH,
-    height: int = PAGE_RENDER_HEIGHT,
+    width: int | None = None,
+    height: int | None = None,
 ) -> tuple[int, bytes]:
     """ProcessPool entry point for an aspect-ratio-preserving PNG.
 
@@ -113,6 +143,9 @@ def render_high_resolution_page_worker(
     out-of-order ``as_completed`` consumers trivial.
     """
 
+    _render_config = RenderConfig.from_env()
+    width = _render_config.render_page_width if width is None else width
+    height = _render_config.render_page_height if height is None else height
     if _WORKER_DOCUMENT is None:
         raise PdfRenderingError("PDF render worker was not initialized.")
     if width <= 0 or height <= 0:
@@ -128,11 +161,14 @@ def render_classification_page(
     path: str | Path,
     page_index: int,
     *,
-    classification_max_size: int = CLASSIFICATION_MAX_SIZE,
-    thumbnail_width: int = THUMBNAIL_WIDTH,
+    classification_max_size: int | None = None,
+    thumbnail_width: int | None = None,
 ) -> RenderedClassificationPage:
     """Render directly at Agent1 resolution in the current process."""
 
+    _render_config = RenderConfig.from_env()
+    classification_max_size = _render_config.render_classification_width if classification_max_size is None else classification_max_size
+    thumbnail_width = _render_config.render_thumbnail_width if thumbnail_width is None else thumbnail_width
     try:
         with _RENDER_LOCK:
             document = pdfium.PdfDocument(str(path))
@@ -157,23 +193,38 @@ def render_high_resolution_page(
     path: str | Path,
     page_index: int,
     *,
-    width: int = PAGE_RENDER_WIDTH,
-    height: int = PAGE_RENDER_HEIGHT,
+    width: int | None = None,
+    height: int | None = None,
 ) -> bytes:
     """Render one aspect-ratio-preserving high-resolution PNG on demand."""
 
+    with render_high_resolution_page_image(path, page_index, width=width, height=height) as image:
+        output = BytesIO()
+        image.save(output, format="PNG")
+        return output.getvalue()
+
+
+def render_high_resolution_page_image(
+    path: str | Path,
+    page_index: int,
+    *,
+    width: int | None = None,
+    height: int | None = None,
+) -> Image.Image:
+    """Render a page bitmap for local processing without PNG encoding."""
+
+    _render_config = RenderConfig.from_env()
+    width = _render_config.render_page_width if width is None else width
+    height = _render_config.render_page_height if height is None else height
     if width <= 0 or height <= 0:
         raise ValueError("Render width and height must be positive.")
     try:
         with _RENDER_LOCK:
             document = pdfium.PdfDocument(str(path))
             try:
-                image = _render_page_image(document, page_index, width, height)
+                return _render_page_image(document, page_index, width, height)
             finally:
                 document.close()
-        output = BytesIO()
-        image.save(output, format="PNG")
-        return output.getvalue()
     except PdfRenderingError:
         raise
     except Exception as exc:
@@ -186,12 +237,16 @@ def render_pdf_page_with_thumbnail(
     path: str | Path,
     page_index: int,
     *,
-    width: int = PAGE_RENDER_WIDTH,
-    height: int = PAGE_RENDER_HEIGHT,
-    thumbnail_width: int = THUMBNAIL_WIDTH,
+    width: int | None = None,
+    height: int | None = None,
+    thumbnail_width: int | None = None,
 ) -> tuple[bytes, bytes]:
     """Render one high-resolution page and a preview thumbnail."""
 
+    _render_config = RenderConfig.from_env()
+    width = _render_config.render_page_width if width is None else width
+    height = _render_config.render_page_height if height is None else height
+    thumbnail_width = _render_config.render_thumbnail_width if thumbnail_width is None else thumbnail_width
     rendered = render_pdf_page_assets(
         path,
         page_index,
@@ -206,10 +261,10 @@ def render_pdf_page_assets(
     path: str | Path,
     page_index: int,
     *,
-    width: int = PAGE_RENDER_WIDTH,
-    height: int = PAGE_RENDER_HEIGHT,
-    classification_max_size: int = CLASSIFICATION_MAX_SIZE,
-    thumbnail_width: int = THUMBNAIL_WIDTH,
+    width: int | None = None,
+    height: int | None = None,
+    classification_max_size: int | None = None,
+    thumbnail_width: int | None = None,
 ) -> RenderedPdfPage:
     """Derive all assets for regression and compatibility callers.
 
@@ -217,6 +272,11 @@ def render_pdf_page_assets(
     been removed; only the native-aspect high-resolution PNG is retained.
     """
 
+    _render_config = RenderConfig.from_env()
+    width = _render_config.render_page_width if width is None else width
+    height = _render_config.render_page_height if height is None else height
+    classification_max_size = _render_config.render_classification_width if classification_max_size is None else classification_max_size
+    thumbnail_width = _render_config.render_thumbnail_width if thumbnail_width is None else thumbnail_width
     started = perf_counter()
     page_png = render_high_resolution_page(
         path,
@@ -250,7 +310,8 @@ def render_pdf_page_assets(
     )
 
 
-def placeholder_thumbnail_png(width: int = THUMBNAIL_WIDTH) -> bytes:
+def placeholder_thumbnail_png(width: int | None = None) -> bytes:
+    width = RenderConfig.from_env().render_thumbnail_width if width is None else width
     output = BytesIO()
     Image.new("RGB", (width, width), (226, 232, 240)).save(output, format="PNG")
     return output.getvalue()
@@ -278,6 +339,7 @@ def _render_classification_from_document(
     classification_max_size: int,
     thumbnail_width: int,
 ) -> RenderedClassificationPage:
+    _render_config = RenderConfig.from_env()
     if classification_max_size <= 0 or thumbnail_width <= 0:
         raise ValueError("Derived PNG sizes must be positive.")
     started = perf_counter()
@@ -285,7 +347,7 @@ def _render_classification_from_document(
         document,
         page_index,
         classification_max_size,
-        round(classification_max_size * CLASSIFICATION_HEIGHT / CLASSIFICATION_MAX_SIZE),
+        round(classification_max_size * _render_config.render_classification_height / _render_config.render_classification_width),
     )
     pdfium_done = perf_counter()
     image = _classification_canvas(image, classification_max_size)
@@ -315,9 +377,10 @@ def _render_classification_from_document(
 
 def _classification_canvas(image: Image.Image, width: int) -> Image.Image:
     """Fit the full page on the reference library's 1080 by 720 white canvas."""
+    _render_config = RenderConfig.from_env()
     if width <= 0:
         raise ValueError("Classification width must be positive.")
-    height = max(1, round(width * CLASSIFICATION_HEIGHT / CLASSIFICATION_MAX_SIZE))
+    height = max(1, round(width * _render_config.render_classification_height / _render_config.render_classification_width))
     image.thumbnail((width, height), Image.Resampling.LANCZOS)
     canvas = Image.new("RGB", (width, height), "white")
     canvas.paste(image, ((width - image.width) // 2, (height - image.height) // 2))

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ...i18n import tr
 from ...models import Inv, Node, Project
+from ..formatting import format_measurement
 from ..voltage_drop.models import VoltageDropReport
 
 
@@ -103,12 +104,12 @@ class ProjectStatsService:
         return panel_counter
 
     @staticmethod
-    def _total_cluster_length(nodes: list[Node]) -> str:
+    def _total_cab_length(nodes: list[Node]) -> str:
         """Return the combined Cluster length in millimetres and feet."""
         total_mm = sum(
-            node.cluster_length.to_mm()
+            node.total_cab_length.to_mm()
             for node in nodes
-            if node.cluster_length is not None
+            if node.total_cab_length is not None
         )
         return f"{total_mm / 304.8:.3f}ft ({total_mm:.12g}mm)"
 
@@ -167,7 +168,7 @@ class ProjectStatsService:
             rackings_counter,
             product_presets_counter,
             self._count_pv_panels(project, all_rows),
-            self._total_cluster_length(all_nodes),
+            self._total_cab_length(all_nodes),
         )
 
     def build_inv_overview(self, project: Project, inv: Inv) -> StatisticsOverview:
@@ -185,7 +186,7 @@ class ProjectStatsService:
             rackings_counter,
             product_presets_counter,
             self._count_pv_panels(project, all_rows),
-            self._total_cluster_length(all_nodes),
+            self._total_cab_length(all_nodes),
         )
 
     def build_node_overview(self, project: Project, node: Node) -> StatisticsOverview:
@@ -250,7 +251,7 @@ class ProjectStatsService:
             rackings_counter, product_presets_counter = self._count_rackings_and_product_presets(project, list(node.rows))
             pitch = self._format_length(node.racking_pitch or inv.racking_pitch)
             wire = self._format_lynx_preset(node.lynx_preset or inv.lynx_preset, project)
-            cluster_length = self._format_length(node.cluster_length)
+            total_cab_length = self._format_length(node.total_cab_length)
             drop, percent = self._format_drop(report, node)
             rows.append(
                 (
@@ -258,8 +259,9 @@ class ProjectStatsService:
                     ", ".join(f"{name}({count})" for name, count in sorted(rackings_counter.items())),
                     pitch,
                     wire,
-                    cluster_length,
-                    str(node.box_position),
+                    total_cab_length,
+                    # A measured box position never shows raw binary-float digits.
+                    format_measurement(node.special_row),
                     ", ".join(f"{name}({count})" for name, count in sorted(product_presets_counter.items())),
                     str(self._calculate_string_count(project, list(node.rows))),
                     drop,

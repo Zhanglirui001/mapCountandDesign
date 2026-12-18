@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
+from threading import Event
 from time import monotonic
 
-from PySide6.QtCore import QEventLoop, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QEventLoop, QSignalBlocker, QThreadPool, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCursor, QDragEnterEvent, QDropEvent
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
     QApplication,
-    QFileDialog,
+    QDialog,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -24,12 +26,18 @@ from PySide6.QtWidgets import (
 )
 
 from ....application.ai_statistics.models import (
+    DrawingPageType,
+    EOR_OPTIONS,
+    LazyPageImages,
+    PROJECT_TYPE_OPTIONS,
     ValidationInvComparison,
     ValidationNodeComparison,
 )
+from ....application.ai_statistics.info_recognition.overall_site import Agent2Cancelled
 from ....i18n import TranslationManager, tr
-from ...viewmodels.ai_statistics import AIStatisticsViewModel
+from ...adapters import WorkspaceAIStatisticsViewModel
 from .dialogs import (
+    EorSelectionDialog,
     UploadFailedDialog,
     UploadProgressDialog,
     UploadReadyDialog,
@@ -41,7 +49,49 @@ from .pages import (
     ValidationPage,
 )
 from .helpers.pdf_upload import PdfUploadError, load_pdf_document, validate_pdf_path
+from .helpers.progress import agent3_progress_percent, progress_tooltip
+from .dialogs.classification_review import prepare_classification_review
 from .workflow_bar import WorkflowBar
+
+
+logger = logging.getLogger(__name__)
+
+
+class _OverallPreviewLoad(QObject):
+    updated = Signal(object)
+
+    def __init__(self, workflow, snapshot) -> None:
+        super().__init__()
+        self.workflow = workflow
+        self.snapshot = snapshot
+        self.cancelled = Event()
+        self.finished = False
+
+    def run(self) -> None:
+        try:
+            self.workflow.load_overall_preview_images(
+                self.snapshot,
+                on_image=lambda: self.updated.emit(self),
+                is_cancelled=self.cancelled.is_set,
+            )
+        except Agent2Cancelled:
+            pass
+        except Exception:
+            logger.warning("Could not load the overall layout preview", exc_info=True)
+        finally:
+            self.finished = True
+            self.updated.emit(self)
+
+
+def _pdf_identity(path: Path | None) -> Path | None:
+    """Normalize a PDF path for comparing the uploaded and core-imported one."""
+
+    if path is None:
+        return None
+    try:
+        return path.expanduser().resolve()
+    except OSError:  # pragma: no cover - missing parent
+        return path
 
 
 class AIStatisticsTab(QWidget):
@@ -53,8 +103,10 @@ class AIStatisticsTab(QWidget):
     _FIRST_RUN_STAGE = 0
     _INFO_RECOGNITION_STAGE = 1
     _ELEMENT_RECOGNITION_STAGE = 2
-    _UPLOAD_PROGRESS_STEP = 8
-    _UPLOAD_TICK_MS = 40
+    _VALIDATION_STAGE = 3
+    _LYNX_PLUS_CLUSTER = "LYNX Plus Cluster"
+    upload_finished = Signal()
+
 
     _STYLE = """
         AIStatisticsTab {
@@ -164,18 +216,23 @@ class AIStatisticsTab(QWidget):
             background: #fff8e6;
             border-color: #f1d48a;
         }
+        QPushButton#agent3IssueButton:disabled {
+            color: #94a3b8;
+            background: #eef2f6;
+            border-color: #dfe4ea;
+        }
         QTreeWidget#agent3StructureTree {
             border: 1px solid #dfe4ea;
             background: #ffffff;
         }
-        QListWidget#agent3IssueList {
+        QTreeWidget#agent3IssueList {
             color: #0f172a;
             background: #ffffff;
             border: 1px solid #dfe4ea;
             selection-color: #0f172a;
             selection-background-color: #dbeafe;
         }
-        QListWidget#agent3IssueList::item:selected {
+        QTreeWidget#agent3IssueList::item:selected {
             color: #0f172a;
             background: #dbeafe;
         }
@@ -202,22 +259,6 @@ class AIStatisticsTab(QWidget):
             color: #245c64;
             background: #ffffff;
             border-bottom-color: #ffffff;
-        }
-        QWidget#previewZoomToolbar {
-            background: #f8fafc;
-            border-bottom: 1px solid #e2e8f0;
-        }
-        QPushButton#previewZoomButton {
-            min-width: 28px;
-            max-width: 28px;
-            padding: 0;
-            font-size: 15px;
-            font-weight: 600;
-        }
-        QPushButton#previewFitButton,
-        QPushButton#previewActualButton {
-            min-width: 82px;
-            padding: 0 8px;
         }
         QScrollArea#agent2ResultTree,
         QWidget#recognitionResultsContent {
@@ -480,6 +521,24 @@ class AIStatisticsTab(QWidget):
             background: #335fd7;
             border-color: #335fd7;
         }
+        QPushButton#exportLynxPlusButton {
+            min-height: 25px;
+            padding: 0 12px;
+            background: #ffffff;
+            color: #047857;
+            border: 1px solid #047857;
+            border-radius: 3px;
+            font-weight: 600;
+        }
+        QPushButton#exportLynxPlusButton:hover {
+            background: #ecfdf3;
+        }
+        QPushButton#exportLynxPlusButton:disabled {
+            color: #94a3b8;
+            background: #ffffff;
+            border-color: #d9e0e7;
+            font-weight: 400;
+        }
         QPushButton#runAiModelButton {
             min-width: 98px;
             min-height: 25px;
@@ -536,7 +595,7 @@ class AIStatisticsTab(QWidget):
     def __init__(
         self,
         parent: QWidget | None = None,
-        view_model: AIStatisticsViewModel | None = None,
+        view_model: WorkspaceAIStatisticsViewModel | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("AIStatisticsTab")
@@ -544,32 +603,49 @@ class AIStatisticsTab(QWidget):
         self.setStyleSheet(self._STYLE)
 
         self._pdf_document = QPdfDocument(self)
-        self._view_model = view_model or AIStatisticsViewModel(parent=self)
+        if view_model is None:
+            raise TypeError("AIStatisticsTab requires a WorkspaceAIStatisticsViewModel")
+        self._view_model = view_model
         self._view_model.state_changed.connect(self._render_view_state)
+        # Workspace adapters emit pdf_changed when a PDF was imported through
+        # the gateway (for example by the MCP bridge); the legacy view model
+        # has no such signal.
+        pdf_changed = getattr(self._view_model, "pdf_changed", None)
+        if pdf_changed is not None:
+            pdf_changed.connect(self._on_pdf_changed)
+        self._view_model.progress_changed.connect(self._update_stage_progress)
         self._view_model.element_progress_changed.connect(
             self._update_agent3_progress_bar
         )
         self._view_model.operation_failed.connect(self._show_agent1_error)
+        self._view_model.repair_plan_paused.connect(self._show_repair_plan_notice)
         self._view_model.information_recognition_failed.connect(
             self._show_agent2_error
         )
         self._pdf_path = self._view_model.state.pdf_path
+        # The QPdfDocument already loaded by the upload path.  pdf_changed
+        # skips reloading when the core import matches this document.
+        self._loaded_pdf_path = _pdf_identity(self._pdf_path)
         self._stage_ai_completed = [False] * 4
         self._furthest_stage = self._view_model.state.furthest_stage
         self._upload_in_progress = False
         self._upload_cancelled = False
-        self._upload_progress = 0
         self._pending_upload_path: Path | None = None
+        self._pending_project_type = ""
+        self._pending_eor = ""
         self._last_upload_success = False
         self._upload_dialog: UploadProgressDialog | None = None
         self._upload_timer = QTimer(self)
-        self._upload_timer.timeout.connect(self._advance_upload_progress)
+        self._upload_timer.setSingleShot(True)
+        self._upload_timer.timeout.connect(self._complete_upload)
         self._agent3_elapsed_timer = QTimer(self)
         self._agent3_elapsed_timer.setInterval(1000)
         self._agent3_elapsed_timer.timeout.connect(
             self._update_agent3_progress_bar
         )
         self._agent3_started_at: float | None = None
+        self._overall_preview_load: _OverallPreviewLoad | None = None
+        self._starting_agent2 = False
         self._setup_ui()
         self._install_compatibility_aliases()
         TranslationManager.instance().language_changed.connect(
@@ -595,6 +671,13 @@ class AIStatisticsTab(QWidget):
         self._page_title.setObjectName("pageTitle")
         toolbar.addWidget(self._page_title)
         toolbar.addStretch()
+        self._export_lynx_plus_button = QPushButton()
+        self._export_lynx_plus_button.setObjectName("exportLynxPlusButton")
+        self._export_lynx_plus_button.clicked.connect(
+            self._export_lynx_plus_statistics
+        )
+        self._export_lynx_plus_button.hide()
+        toolbar.addWidget(self._export_lynx_plus_button)
         self._upload_button = QPushButton()
         self._upload_button.clicked.connect(self._choose_pdf)
         toolbar.addWidget(self._upload_button)
@@ -643,14 +726,23 @@ class AIStatisticsTab(QWidget):
             self._on_page_classification_changed
         )
         self.info_recognition_page = InfoRecognitionPage()
+        self.info_recognition_page.review_saved.connect(self._save_information_review)
         self.info_recognition_page.review_requirement_changed.connect(
             self._update_stage_actions
         )
-        self.element_recognition_page = ElementRecognitionPage()
+        self.info_recognition_page.orientation_changed.connect(
+            self._on_overall_site_orientation_changed
+        )
+        self.element_recognition_page = ElementRecognitionPage(
+            submit_rename=self._view_model.replace_element_review,
+        )
         self.element_recognition_page.review_changed.connect(
             self._view_model.replace_element_review
         )
         self.element_recognition_page.table_review_changed.connect(
+            self._view_model.replace_element_result
+        )
+        self.element_recognition_page.result_review_changed.connect(
             self._view_model.replace_element_result
         )
         self.element_recognition_page.inv_settings_changed.connect(
@@ -680,8 +772,22 @@ class AIStatisticsTab(QWidget):
         root.addWidget(self._stage_stack, 1)
         self._update_stage_actions()
 
+    def _update_stage_progress(self, completed: int, total: int) -> None:
+        state = self._view_model.state
+        if state.recognition_queued:
+            return
+        if state.information_recognition_running:
+            bar = self._agent2_progress
+        elif state.classification_running:
+            bar = self._agent1_progress
+        else:
+            return
+        bar.setRange(0, max(1, total))
+        bar.setValue(completed)
+
     def _update_stage_actions(self) -> None:
         """Enable Run/Confirm based on PDF load and the active workflow page."""
+        self._update_lynx_plus_export_button()
         if self._upload_in_progress:
             self._run_button.setEnabled(False)
             self._upload_button.setEnabled(False)
@@ -764,6 +870,13 @@ class AIStatisticsTab(QWidget):
                 tr("ai_statistics.queue.waiting", "Queued · {count} task(s) ahead").format(count=state.queue_position))
             return
         labels = {
+            "cab_tile": tr("ai_statistics.agent3_progress.cab_tile", "CAB tile inference"),
+            "cluster_previews": tr("ai_statistics.agent3_progress.cluster_previews", "Cluster previews"),
+            "lynx_geometry": tr("ai_statistics.agent3_progress.lynx_geometry", "LYNX geometry"),
+            "node_ocr": tr("ai_statistics.agent3_progress.qwen_node_names", "Node names"),
+            "lynx_regions": tr("ai_statistics.agent3_progress.lynx_regions", "LYNX regions"),
+            "scale_recognition": tr("ai_statistics.agent3_progress.scale_recognition", "Scale recognition"),
+            "cab_detection": tr("ai_statistics.agent3_progress.cab_detection", "CAB detection"),
             "rendering": tr(
                 "ai_statistics.agent3_progress.rendering",
                 "Render",
@@ -788,10 +901,6 @@ class AIStatisticsTab(QWidget):
                 "ai_statistics.agent3_progress.qwen_node_names",
                 "Node names",
             ),
-            "claude_node_review": tr(
-                "ai_statistics.agent3_progress.claude_node_review",
-                "Node review",
-            ),
             "geometry": tr(
                 "ai_statistics.agent3_progress.geometry",
                 "Geometry",
@@ -802,40 +911,13 @@ class AIStatisticsTab(QWidget):
             ),
         }
         if state.element_progress_steps:
-            completed = sum(
-                step.completed for step in state.element_progress_steps
+            percent = agent3_progress_percent(
+                state.element_progress_steps, state.element_progress_active_tasks,
             )
-            total = sum(step.total for step in state.element_progress_steps)
         else:
-            completed = state.progress_completed
-            total = state.progress_total
-        total = max(1, total)
-        active_keys = {
-            step.key for step in state.element_progress_steps if step.active > 0
-        }
-        display_priority = (
-            "table_recognition",
-            "qwen_node_names",
-            "claude_node_review",
-            "tracker_detection",
-            "box_detection",
-            "rendering",
-            "preparing",
-            "geometry",
-            "finalizing",
-        )
-        active_labels = [
-            labels[key] for key in display_priority if key in active_keys
-        ]
-        if active_labels:
-            step_label = "+".join(active_labels[:2])
-            if len(active_labels) > 2:
-                step_label += f"+{len(active_labels) - 2}"
-        else:
-            step_label = labels.get(
-                state.element_progress_current_step,
-                tr("ai_statistics.agent3_progress.starting", "Starting"),
-            )
+            percent = 100 * state.progress_completed // max(1, state.progress_total)
+        # The progress bar is hidden when the result has arrived and been committed.
+        percent = min(percent, 99)
         elapsed = self._format_elapsed(
             monotonic() - self._agent3_started_at
             if self._agent3_started_at is not None
@@ -845,59 +927,15 @@ class AIStatisticsTab(QWidget):
             "ai_statistics.agent3_progress.elapsed",
             "Time {elapsed}",
         ).format(elapsed=elapsed)
-        self._agent3_progress.setRange(0, total)
-        self._agent3_progress.setValue(min(completed, total))
+        self._agent3_progress.setRange(0, 100)
+        self._agent3_progress.setValue(percent)
+        # 只保留完成比例与耗时：当前任务明细在并行步骤间来回切换，文本宽度
+        # 反复变化会让进度条跳动，而且这些明细已由悬浮提示（tooltip）给出。
         self._agent3_progress.setFormat(
-            f"Agent3 · {step_label} · {completed}/{total} · {elapsed_text}"
+            f"Agent3 · {percent}% · {elapsed_text}"
         )
-        active_tasks = sorted(
-            state.element_progress_active_tasks,
-            key=lambda task: (
-                task.worker_name,
-                task.page_number if task.page_number is not None else 0,
-                task.step,
-            ),
-        )
-        tooltip_lines = [
-            tr(
-                "ai_statistics.agent3_progress.tooltip_title",
-                "Currently processing",
-            )
-        ]
-        for index, task in enumerate(active_tasks, start=1):
-            page_text = (
-                tr(
-                    "ai_statistics.agent3_progress.page",
-                    "Page {page}",
-                ).format(page=task.page_number)
-                if task.page_number is not None
-                else tr(
-                    "ai_statistics.agent3_progress.overall",
-                    "Overall task",
-                )
-            )
-            line = tr(
-                "ai_statistics.agent3_progress.tooltip_task",
-                "Thread {index}: {step} · {page}",
-            ).format(
-                index=index,
-                step=labels.get(task.step, task.step),
-                page=page_text,
-            )
-            if task.detail:
-                line += f" · {task.detail}"
-            tooltip_lines.append(line)
-        if not active_tasks:
-            tooltip_lines.append(
-                labels.get(
-                    state.element_progress_current_step,
-                    tr(
-                        "ai_statistics.agent3_progress.starting",
-                        "Starting",
-                    ),
-                )
-            )
-        tooltip_text = "\n".join(tooltip_lines)
+        tooltip_text = progress_tooltip(state.element_progress_active_tasks, labels,
+                                        state.element_progress_current_step)
         self._agent3_progress.setToolTip(tooltip_text)
         # Updating QWidget.toolTip() alone does not repaint an already-open
         # native tooltip. Re-show it while the pointer remains over the bar so
@@ -918,6 +956,25 @@ class AIStatisticsTab(QWidget):
         if hours:
             return f"{hours:d}:{minutes:02d}:{secs:02d}"
         return f"{minutes:02d}:{secs:02d}"
+
+    def _save_information_review(self, results, checkpoint: bool) -> None:
+        # Acknowledge the rendered draft without rebuilding/deleting the editor
+        # that is currently emitting itemChanged. Keep original source metadata
+        # and column mappings until a genuinely new result replaces the table.
+        page = self.info_recognition_page
+        previous = page._display_results
+        page._display_results = tuple(results)
+        try:
+            self._view_model.update_overall_site_review(tuple(results), page.selected_orientation)
+        except RuntimeError as exc:
+            page._display_results = previous
+            raise ValueError(str(exc)) from exc
+        save_history = getattr(self._view_model, "save_history", None)
+        if checkpoint and save_history is not None:
+            try:
+                save_history()
+            except Exception as exc:
+                QMessageBox.warning(self, tr("project_history.error", "Project History Error"), str(exc))
 
     def _is_confirm_enabled(
         self,
@@ -944,7 +1001,6 @@ class AIStatisticsTab(QWidget):
             raise ValueError(f"Invalid workflow stage index: {index}")
         previous = self.current_stage
         self._view_model.set_current_stage(index)
-        self._render_view_state()
         if index != previous:
             self.stage_changed.emit(index)
         state = self._view_model.state
@@ -964,7 +1020,10 @@ class AIStatisticsTab(QWidget):
         furthest_stage = self._view_model.state.furthest_stage
         if furthest_stage is None or index > furthest_stage:
             return
-        self.set_current_stage(index)
+        try:
+            self.set_current_stage(index)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, tr("common.error", "Error"), str(exc))
 
     def _open_inv_in_agent3(self, comparison: ValidationInvComparison) -> None:
         """Return to Agent3 showing the INV page Agent4 compared."""
@@ -1021,18 +1080,9 @@ class AIStatisticsTab(QWidget):
                 state.page_classification,
                 state.pdf_path,
             )
-            # High-resolution PNGs belong on the Agent2 worker. The GUI
-            # preview uses Agent1 thumbnails while recognition is running so
-            # the first transition does not decode 6000px pixmaps.
-            overall_images = self._overall_preview_images(state)
-            self.info_recognition_page.show_results(
-                overall_images,
-                state.overall_site_extractions,
-                running=state.information_recognition_running,
-                status=state.stage_statuses[1].fallback,
-                orientation=state.overall_site_orientation,
-            )
+            self._render_overall_preview(state)
         else:
+            self._cancel_overall_preview_load()
             self.info_recognition_page.clear_results()
         # Metadata-only request: evaluating the full request here would render
         # every Array Layout page at high resolution on the GUI thread.
@@ -1042,14 +1092,20 @@ class AIStatisticsTab(QWidget):
         self.element_recognition_page.set_result(
             state.element_recognition_result,
             (
-                state.page_classification.cached_page_images()
+                (
+                    state.page_classification.page_images
+                    if state.element_recognition_result is not None
+                    else state.page_classification.cached_page_images()
+                )
                 if state.page_classification is not None
                 else {}
             ),
+            running=state.element_running,
         )
         self.validation_page.set_pdf_name(
             state.pdf_path.name if state.pdf_path is not None else None
         )
+        self.validation_page.set_workflow_project_type(state.project_type)
         self.validation_page.set_report(
             self._view_model.workflow.snapshot.validation_report
         )
@@ -1061,29 +1117,94 @@ class AIStatisticsTab(QWidget):
         classification = state.page_classification
         if classification is None:
             return {}
-        if not state.information_recognition_running:
-            cached = classification.cached_images_for_type("Overall Layout")
-            if cached:
-                return cached
-        return classification.thumbnail_images_for_type("Overall Layout")
+        page_type = DrawingPageType.OVERALL_LAYOUT.value
+        images = classification.cached_images_for_type(page_type)
+        if isinstance(classification.page_images, LazyPageImages):
+            return images
+        return classification.thumbnail_images_for_type(page_type) | images
+
+    def _render_overall_preview(self, state) -> None:
+        classification = state.page_classification
+        if classification is None:
+            return
+        active = state.current_stage == self._INFO_RECOGNITION_STAGE
+        load = self._overall_preview_load
+        if load is not None and (
+            not active or load.snapshot.page_classification is not classification
+        ):
+            self._cancel_overall_preview_load()
+            load = None
+        images = self._overall_preview_images(state) if active else None
+        numbers = classification.available_page_numbers_for_type(
+            DrawingPageType.OVERALL_LAYOUT.value
+        )
+        missing = images is not None and bool(numbers.difference(images))
+        recognizing = self._starting_agent2 or state.information_recognition_running
+        if missing and isinstance(classification.page_images, LazyPageImages):
+            if load is None and not recognizing:
+                workflow = self._view_model.workflow
+                snapshot = workflow.snapshot
+                if snapshot.page_classification is classification:
+                    load = self._overall_preview_load = _OverallPreviewLoad(workflow, snapshot)
+                    load.updated.connect(self._overall_preview_updated, Qt.ConnectionType.QueuedConnection)
+                    QThreadPool.globalInstance().start(load.run)
+        loading = missing and (
+            recognizing or (load is not None and not load.finished)
+        )
+        self.info_recognition_page.show_results(
+            images,
+            state.overall_site_extractions,
+            running=state.information_recognition_running,
+            status=state.stage_statuses[1].fallback,
+            orientation=state.overall_site_orientation,
+            preview_loading=loading,
+            preview_unavailable=missing and not loading,
+        )
+
+    @Slot(object)
+    def _overall_preview_updated(self, load: _OverallPreviewLoad) -> None:
+        if load is self._overall_preview_load:
+            self._render_overall_preview(self._view_model.state)
+
+    def _cancel_overall_preview_load(self) -> None:
+        if self._overall_preview_load is not None:
+            self._overall_preview_load.cancelled.set()
+            self._overall_preview_load = None
+
+    def _on_overall_site_orientation_changed(self, orientation: str | None) -> None:
+        try:
+            self._view_model.update_overall_site_orientation(orientation)
+        except RuntimeError as exc:
+            # Busy writes are deferred by the adapter. A non-retryable failure
+            # restores the committed value without submitting another command.
+            combo = self.info_recognition_page.orientation_combo
+            with QSignalBlocker(combo):
+                combo.setCurrentIndex(
+                    combo.findData(self._view_model.state.overall_site_orientation)
+                )
+            QMessageBox.warning(self, tr("common.error", "Error"), str(exc))
 
     def _on_page_classification_changed(
         self,
         page_number: int,
         page_type: str,
     ) -> None:
-        self._view_model.update_page_classification(page_number, page_type)
-        self._render_view_state()
+        try:
+            self._view_model.update_page_classification(page_number, page_type)
+        except RuntimeError as exc:
+            self.page_classification_page.restore_page_type(page_number)
+            QMessageBox.warning(self, tr("common.error", "Error"), str(exc))
 
-    def _choose_pdf(self) -> None:
-        path, _selected_filter = QFileDialog.getOpenFileName(
-            self,
-            tr("ai_statistics.upload_dialog", "Select Drawing PDF"),
-            "",
-            tr("ai_statistics.pdf_filter", "PDF Files (*.pdf)"),
-        )
-        if path:
-            self.load_pdf(path)
+    def _choose_pdf(self, initial_path: str = "") -> None:
+        if self._upload_in_progress or self._view_model.is_ai_running:
+            return
+        dialog = EorSelectionDialog(self, initial_path=initial_path)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._pending_project_type = dialog.project_type
+        self._pending_eor = dialog.eor
+        if not self.load_pdf(dialog.file_path):
+            self._clear_pending_drawing_context()
 
     def _show_upload_error(self, error: PdfUploadError) -> None:
         dialog = UploadFailedDialog(error, self)
@@ -1110,58 +1231,103 @@ class AIStatisticsTab(QWidget):
         dialog.close_without_cancel()
         dialog.deleteLater()
 
+    def _on_pdf_changed(self, path: str) -> None:
+        """Reload the PDF preview when the workspace import changed the PDF.
+
+        The upload path already loaded the document before calling
+        ``load_pdf``; ``_loaded_pdf_path`` lets this handler skip that
+        duplicate reload while still covering imports made by the bridge.
+        """
+
+        pdf_path = _pdf_identity(Path(path)) if path else None
+        if pdf_path == self._loaded_pdf_path:
+            if pdf_path is None:
+                self.page_classification_page.show_empty()
+            return
+        if pdf_path is None:
+            self._loaded_pdf_path = None
+            self._pdf_document.close()
+            self.page_classification_page.show_empty()
+            return
+        self._pdf_document.close()
+        error, _page_count = load_pdf_document(self._pdf_document, pdf_path)
+        if error is not None:
+            # The gateway already validated the import; a Qt load failure is
+            # a rendering problem, not a reason to show an upload dialog.
+            self._loaded_pdf_path = None
+            self.page_classification_page.show_empty()
+            return
+        self._loaded_pdf_path = pdf_path
+        self.page_classification_page.set_pdf_loaded(pdf_path.name)
+
+    def _adopt_history_pdf(self, document: QPdfDocument, path: Path) -> None:
+        previous = self._pdf_document
+        self._pdf_document = document
+        self._loaded_pdf_path = _pdf_identity(path)
+        self.page_classification_page.set_pdf_loaded(path.name, pdf_document=document)
+        previous.close()
+        previous.deleteLater()
+
     def _reset_pdf_state(self) -> None:
         self._view_model.clear_pdf()
+        self._loaded_pdf_path = None
         self._pdf_document.close()
         self.page_classification_page.show_empty()
+        self._render_view_state()
+
+    def _restore_project_pdf_document(self) -> None:
+        """A failed replacement must leave the committed project's preview usable."""
+        self._pdf_document.close()
+        path = self._view_model.workflow.snapshot.pdf_path
+        self._loaded_pdf_path = _pdf_identity(path) if path is not None else None
+        if path is not None:
+            load_pdf_document(self._pdf_document, path)
         self._render_view_state()
 
     def _cancel_upload(self) -> None:
         if not self._upload_in_progress:
             return
         self._upload_cancelled = True
+        if self._view_model.file_tasks.running:
+            self._view_model.cancel_pdf_import()
+            return
         self._upload_timer.stop()
         self._close_upload_dialog()
         self._upload_in_progress = False
         self._pending_upload_path = None
+        self._clear_pending_drawing_context()
         if self._pdf_path is None:
             self.page_classification_page.show_empty()
         else:
             self.page_classification_page.set_pdf_loaded(self._pdf_path.name)
         self._update_stage_actions()
-
-    def _advance_upload_progress(self) -> None:
-        if self._upload_cancelled or self._pending_upload_path is None:
-            return
-        self._upload_progress = min(
-            90,
-            self._upload_progress + self._UPLOAD_PROGRESS_STEP,
-        )
-        if self._upload_dialog is not None:
-            self._upload_dialog.set_progress(self._upload_progress)
-        if self._upload_progress >= 90:
-            self._upload_timer.stop()
-            self._complete_upload()
+        self.upload_finished.emit()
 
     def _complete_upload(self) -> None:
         if self._upload_cancelled or self._pending_upload_path is None:
             return
 
         pdf_path = self._pending_upload_path
-        self._pdf_document.close()
-        error, page_count = load_pdf_document(self._pdf_document, pdf_path)
-        if error is not None:
+        project_type = self._pending_project_type
+        eor = self._pending_eor
+        self._clear_pending_drawing_context()
+        try:
+            self._view_model.load_pdf(
+                pdf_path,
+                0,
+                project_type=project_type,
+                eor=eor,
+            )
+        except Exception as exc:
             self._upload_in_progress = False
             self._pending_upload_path = None
             self._last_upload_success = False
             self._close_upload_dialog()
-            self._reset_pdf_state()
-            self._update_page_title()
             self._update_stage_actions()
-            self._show_upload_error(error)
+            if not self._upload_cancelled:
+                QMessageBox.warning(self, tr("project_history.error", "Project History Error"), str(exc))
+            self.upload_finished.emit()
             return
-
-        self._view_model.load_pdf(pdf_path, page_count)
         self.page_classification_page.set_pdf_loaded(pdf_path.name)
         self._render_view_state()
         self._upload_in_progress = False
@@ -1170,8 +1336,9 @@ class AIStatisticsTab(QWidget):
         self._close_upload_dialog()
         self._update_page_title()
         self._update_stage_actions()
-        self._show_upload_ready(pdf_path.name, page_count)
+        self._show_upload_ready(pdf_path.name, self._view_model.state.page_count)
         self.pdf_loaded.emit(str(pdf_path))
+        self.upload_finished.emit()
 
     def _start_upload(self, path: str | Path) -> bool:
         pdf_path = Path(path)
@@ -1181,52 +1348,47 @@ class AIStatisticsTab(QWidget):
             return False
 
         if self._upload_in_progress:
+            project_type = self._pending_project_type
+            eor = self._pending_eor
             self._cancel_upload()
+            self._pending_project_type = project_type
+            self._pending_eor = eor
 
-        self._reset_pdf_state()
+        # Keep the committed project intact until the new import succeeds.
         self._upload_in_progress = True
         self._upload_cancelled = False
-        self._upload_progress = 0
         self._pending_upload_path = pdf_path
         self._last_upload_success = False
         self._open_upload_dialog(pdf_path.name)
         self._update_stage_actions()
-        self._upload_timer.start(self._UPLOAD_TICK_MS)
+        self._upload_timer.start(0)
         return True
 
     def load_pdf(self, path: str | Path) -> bool:
         """Load *path* with uploading progress UI."""
         if not self._start_upload(path):
             return False
-        # The upload progress is driven by the upload timer, so wait for it
-        # while keeping the GUI responsive.  processEvents() returns as soon
-        # as the queue is empty even with a deadline, hence the short sleep
-        # between pumps; a bare loop would spin the GUI thread at 100% CPU.
-        while self._upload_in_progress:
-            QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents)
-            QThread.msleep(5)
+        loop = QEventLoop(self)
+        self.upload_finished.connect(loop.quit, Qt.ConnectionType.QueuedConnection)
+        try:
+            if self._upload_in_progress:
+                loop.exec()
+        finally:
+            self.upload_finished.disconnect(loop.quit)
+            loop.deleteLater()
         return self._last_upload_success
 
-    def load_pdf_for_tools(self, path: str | Path) -> None:
+    def load_pdf_for_tools(self, path: str | Path, *, project_type: str = "", eor: str = "") -> None:
         """Load through the shared ViewModel without modal upload dialogs."""
         if self._upload_in_progress or self._view_model.is_ai_running:
             raise RuntimeError("An upload or recognition task is already running.")
+        if project_type not in PROJECT_TYPE_OPTIONS or eor not in EOR_OPTIONS:
+            raise ValueError("Supply both a valid project_type and EOR when importing a PDF.")
         pdf_path = Path(path).resolve()
         error = validate_pdf_path(pdf_path)
         if error is not None:
             raise ValueError(str(error))
-        document = QPdfDocument(self)
-        error, page_count = load_pdf_document(document, pdf_path)
-        if error is not None:
-            document.deleteLater()
-            raise ValueError(str(error))
-        document.close()
-        document.deleteLater()
-        self._pdf_document.close()
-        error, _ = load_pdf_document(self._pdf_document, pdf_path)
-        if error is not None:
-            raise ValueError(str(error))
-        self._view_model.load_pdf(pdf_path, page_count)
+        self._view_model.load_pdf(pdf_path, 0, project_type=project_type, eor=eor)
         self.page_classification_page.set_pdf_loaded(pdf_path.name)
         self._render_view_state()
         self.pdf_loaded.emit(str(pdf_path))
@@ -1240,6 +1402,24 @@ class AIStatisticsTab(QWidget):
             self.page_classification_page.show_pdf(state.pdf_path.name)
         self._view_model.start_ai_model()
 
+    def _show_repair_plan_notice(self, result: dict) -> None:
+        blocked = result.get("blocked_batches") or [result.get("blocked_batch") or {}]
+        pages = ", ".join(map(str, sorted({page for group in blocked for page in group.get("page_numbers", [])})))
+        if pages:
+            message = tr(
+                "ai_statistics.repair_blocked_pages",
+                "Repair paused on pages {pages}. This batch was not applied; details are available to the repair assistant.",
+            ).format(pages=pages)
+        else:
+            message = tr(
+                "ai_statistics.repair_paused",
+                "Repair paused. Details are available to the repair assistant.",
+            )
+        logger.warning("Repair paused: %s", result.get("error", ""))
+        notify = getattr(self.window(), "show_status_notice", None)
+        if notify is not None:
+            notify(message)
+
     def _show_agent1_error(self, message: str) -> None:
         if getattr(self, "_tool_session_active", False):
             return  # The workflow renders the error; the bridge reports it to Codex.
@@ -1252,42 +1432,77 @@ class AIStatisticsTab(QWidget):
     def _show_agent2_error(self, message: str) -> None:
         if getattr(self, "_tool_session_active", False):
             return
-        QMessageBox.warning(
-            self,
-            tr(
-                "ai_statistics.agent2_failed",
-                "Information Recognition Failed",
-            ),
-            message,
+        dialog = QMessageBox(QMessageBox.Icon.Warning, tr(
+            "ai_statistics.agent2_failed", "Information Recognition Failed",
+        ), message, QMessageBox.StandardButton.Close, self)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setInformativeText(tr(
+            "ai_statistics.agent2_partial_help",
+            "Successful pages are kept. Review the classifications in Agent1 or retry the remaining pages.",
+        ))
+        review_button = dialog.addButton(
+            tr("ai_statistics.agent2_review_classification", "Review Agent1 Classification"),
+            QMessageBox.ButtonRole.ActionRole,
         )
+        dialog.exec()
+        if dialog.clickedButton() is review_button:
+            self.set_current_stage(self._FIRST_RUN_STAGE)
 
     def _confirm_current_stage(self) -> None:
+        try:
+            self._confirm_reviewed_stage()
+        except ValueError as exc:
+            QMessageBox.warning(self,
+                tr("ai_statistics.review_required", "Review Required"), str(exc))
+
+    def _confirm_reviewed_stage(self) -> None:
         index = self.current_stage
         if index >= len(self.pages) - 1:
             return
+        review_options = {}
+        if index == self._FIRST_RUN_STAGE:
+            review_options = prepare_classification_review(self, self._view_model)
+            if review_options is None:
+                return
         if (
             index == self._INFO_RECOGNITION_STAGE
             and self._view_model.state.overall_site_extractions
         ):
-            orientation = self.info_recognition_page.selected_orientation
-            if orientation is None:
+            page = self.info_recognition_page
+            if page.selected_orientation is None:
                 return
-            self._view_model.update_overall_site_review(
-                self.info_recognition_page.edited_extractions(),
-                orientation,
+            editor = QApplication.focusWidget()
+            if editor is not None and page.result_tree.isAncestorOf(editor):
+                editor.clearFocus()
+            tracker_edits = page.prepare_tracker_edit()
+            results = tracker_edits if tracker_edits is not None else page.edited_extractions(
+                include_tracker_edits=False,
             )
-        next_stage = self._view_model.confirm_current_stage()
-        if next_stage != index:
-            self.stage_changed.emit(next_stage)
-        if (
-            next_stage
-            in {
-                self._INFO_RECOGNITION_STAGE,
-                self._ELEMENT_RECOGNITION_STAGE,
-            }
-            and self._view_model.state.run_enabled
-        ):
-            self._run_ai_model()
+            if results != page._display_results:
+                self._save_information_review(results, checkpoint=False)
+            if tracker_edits is not None:
+                page.finish_tracker_edit()
+        self._starting_agent2 = index == self._FIRST_RUN_STAGE
+        try:
+            next_stage = self._view_model.confirm_current_stage(**review_options)
+            if next_stage != index:
+                self.stage_changed.emit(next_stage)
+                state = self._view_model.state
+                needs_result = (
+                    (next_stage == self._INFO_RECOGNITION_STAGE and (
+                        not state.overall_site_extractions or self._view_model.workflow.snapshot.overall_site_retry_pending
+                    ))
+                    or (
+                        next_stage == self._ELEMENT_RECOGNITION_STAGE
+                        and state.element_recognition_result is None
+                    )
+                )
+                if needs_result and state.run_enabled:
+                    self._run_ai_model()
+        finally:
+            self._starting_agent2 = False
+        if index == self._FIRST_RUN_STAGE and next_stage == self._INFO_RECOGNITION_STAGE:
+            self._render_overall_preview(self._view_model.state)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
         urls = event.mimeData().urls()
@@ -1296,8 +1511,28 @@ class AIStatisticsTab(QWidget):
 
     def dropEvent(self, event: QDropEvent) -> None:
         path = event.mimeData().urls()[0].toLocalFile()
-        if self.load_pdf(path):
-            event.acceptProposedAction()
+        event.acceptProposedAction()
+        self._choose_pdf(path)
+
+    def _update_lynx_plus_export_button(self) -> None:
+        state = self._view_model.state
+        visible = (
+            state.current_stage == self._VALIDATION_STAGE
+            and state.project_type == self._LYNX_PLUS_CLUSTER
+        )
+        self._export_lynx_plus_button.setVisible(visible)
+        self._export_lynx_plus_button.setEnabled(
+            visible
+            and not self._upload_in_progress
+            and self._view_model.workflow.snapshot.validation_report is not None
+        )
+
+    def _export_lynx_plus_statistics(self) -> None:
+        self.validation_page.download_lynx_plus_statistics()
+
+    def _clear_pending_drawing_context(self) -> None:
+        self._pending_project_type = ""
+        self._pending_eor = ""
 
     def _update_page_title(self) -> None:
         state = self._view_model.state
@@ -1313,6 +1548,12 @@ class AIStatisticsTab(QWidget):
         )
 
     def _retranslate(self) -> None:
+        self._export_lynx_plus_button.setText(
+            tr(
+                "ai_statistics.validation.export_lynx_plus",
+                "Export LYNX Plus Statistics",
+            )
+        )
         self._upload_button.setText(
             tr("ai_statistics.upload_button", "Upload PDF")
         )
@@ -1329,6 +1570,7 @@ class AIStatisticsTab(QWidget):
 
     def closeEvent(self, event) -> None:
         if self._view_model.shutdown():
+            self._cancel_overall_preview_load()
             event.accept()
         else:
             event.ignore()

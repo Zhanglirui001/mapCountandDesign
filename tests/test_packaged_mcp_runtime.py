@@ -5,6 +5,9 @@ from pathlib import Path
 
 from count_and_design.integration import runtime
 from count_and_design.integration.mcp_server import BridgeClient
+import pytest
+
+pytestmark = pytest.mark.unit
 
 
 def test_frozen_runtime_uses_user_data_and_same_executable(tmp_path, monkeypatch):

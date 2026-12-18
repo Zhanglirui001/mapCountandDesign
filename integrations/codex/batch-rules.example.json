@@ -1,0 +1,11 @@
+[
+  {
+    "source": "nodes",
+    "where": {"page_number": 1, "name": "CBX-O1"},
+    "action": {
+      "op": "rename_node",
+      "name": "CBX-01",
+      "reason": "已核对第 1 页原图标注，字母 O 实际为数字 0"
+    }
+  }
+]

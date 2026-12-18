@@ -1,0 +1,133 @@
+{
+  "EmbeddingConfig": {
+    "endpoint_path": "/v1/embeddings",
+    "models_path": "/v1/models",
+    "model": "",
+    "timeout": 120.0,
+    "model_probe_timeout": 5.0,
+    "max_concurrency": 8,
+    "dimensions": 2048,
+    "encoding_format": "float",
+    "system_prompt": "Represent the user's input."
+  },
+  "RoboflowConfig": {
+    "base_url": "",
+    "api_key": "",
+    "timeout": 300.0,
+    "vlm": "gpt-6.1-sol",
+    "block_type": "",
+    "max_tokens": null,
+    "jobs": 15
+  },
+  "DrawingClassificationConfig": {
+    "min_score": 0.675,
+    "max_workers": 12,
+    "render_processes": 4,
+    "embedding_concurrency": 8,
+    "max_in_flight": 12
+  },
+  "DeepSeekOcrConfig": {
+    "model": "",
+    "prompt": "Free OCR.",
+    "api_key": "EMPTY",
+    "max_tokens": 4096,
+    "timeout": 120.0
+  },
+  "QwenLlmConfig": {
+    "chat_completions_path": "/v1/chat/completions",
+    "responses_path": "/v1/responses",
+    "models_path": "/v1/models",
+    "model": "",
+    "api_key": "EMPTY",
+    "timeout": 120.0,
+    "model_probe_timeout": 5.0,
+    "max_completion_tokens": 4096,
+    "temperature": null,
+    "reasoning_effort": "none",
+    "include_reasoning": false
+  },
+  "BedrockOpenAIConfig": {
+    "model": "us.openai.gpt-6.1-terra",
+    "region": "us-east-1",
+    "max_tokens": 16384,
+    "reasoning": "low",
+    "timeout": 300.0
+  },
+  "LynxClusterConfig": {
+    "model": "us.openai.gpt-6.1-terra",
+    "fallback_model": "",
+    "region": "us-east-1",
+    "max_tokens": 16384,
+    "reasoning": "low",
+    "timeout": 300.0,
+    "jobs": 15,
+    "strategy": "bedrock",
+    "transport_max_attempts": 3
+  },
+  "OpenRouterLlmConfig": {
+    "model": "deepseek/deepseek-v4.1-flash-1017:nitro",
+    "fallback_model": "z-ai/glm-5.3-flash",
+    "base_url": "https://openrouter.ai/api/v1",
+    "chat_completions_path": "/chat/completions",
+    "models_path": "/models",
+    "max_tokens": null,
+    "temperature": null,
+    "timeout": 60.0,
+    "transport_max_attempts": 3,
+    "model_probe_timeout": 5.0,
+    "http_referer": "",
+    "app_title": "count-and-design"
+  },
+  "SystemOneNodeConfig": {
+    "base_url": "http://systemone.test",
+    "backend": "local",
+    "endpoint_path": "/v1/systemone",
+    "model": "clef-27b-fp8",
+    "api_key": "",
+    "timeout": 60.0,
+    "max_concurrency": 16,
+    "max_candidates": 96,
+    "no_match_label": "No Match",
+    "min_confidence": 0.0,
+    "retry_below": 0.8
+  },
+  "BlockDiagramTableConfig": {
+    "strategy": "yolo_glm",
+    "bedrock_max_transport_bytes": 5242880,
+    "yolo_detection_confidence": 0.25,
+    "yolo_fallback_confidence": 0.8,
+    "yolo_bbox_expansion_ratio": 0.01,
+    "yolo_max_det": 300
+  },
+  "MinerUOcrConfig": {
+    "timeout": 300.0,
+    "backend": "hybrid-engine",
+    "effort": "medium",
+    "lang_list": [
+      "en"
+    ]
+  },
+  "OverallSiteExtractionConfig": {
+    "strategy": "yolo_glm",
+    "mineru_max_attempts": 3,
+    "mineru_retry_max_dimension": 6000,
+    "bedrock_max_transport_bytes": 5242880,
+    "bedrock_max_tokens": 12000,
+    "openrouter_model": "deepseek/deepseek-v4.1-flash-1017:nitro",
+    "yolo_detection_confidence": 0.5,
+    "yolo_fallback_confidence": 0.9,
+    "yolo_weak_inv_confidence": 0.5,
+    "yolo_bbox_expansion_ratio": 0.01,
+    "yolo_max_det": 300,
+    "batch_claude_enabled": true,
+    "batch_claude_max_pages": 20
+  },
+  "YoloDetectionConfig": {
+    "tracker_confidence": 0.35,
+    "box_confidence": 0.25,
+    "block_schedule_confidence": 0.25,
+    "block_schedule_fallback_confidence": 0.8,
+    "block_schedule_bbox_expansion_ratio": 0.01,
+    "max_det": 300
+  }
+}

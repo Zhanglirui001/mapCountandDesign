@@ -7,13 +7,10 @@ from pathlib import Path
 
 from PySide6.QtPdf import QPdfDocument
 
-MAX_PDF_BYTES = 500 * 1024 * 1024
-
 
 class PdfUploadError(Enum):
     UNSUPPORTED_FILE_TYPE = "unsupported_file_type"
     PDF_ENCRYPTED = "pdf_encrypted"
-    FILE_TOO_LARGE = "file_too_large"
     NO_READABLE_PAGES = "no_readable_pages"
     PAGE_RENDER_FAILED = "page_render_failed"
     UPLOAD_INTERRUPTED = "upload_interrupted"
@@ -31,8 +28,6 @@ def validate_pdf_path(path: Path) -> PdfUploadError | None:
         return PdfUploadError.PAGE_RENDER_FAILED
     if size == 0:
         return PdfUploadError.NO_READABLE_PAGES
-    if size > MAX_PDF_BYTES:
-        return PdfUploadError.FILE_TOO_LARGE
     return None
 
 

@@ -81,7 +81,10 @@ class CategoryVectorStore:
         page_type = {"array_layout": DrawingPageType.ARRAY_LAYOUT.value,
                      "overall_site_layout": DrawingPageType.OVERALL_LAYOUT.value,
                      "dc_collection_system_summary": DrawingPageType.OVERALL_LAYOUT.value,
-                     "summary_table": DrawingPageType.OVERALL_LAYOUT.value}.get(
+                     "summary_table": DrawingPageType.OVERALL_LAYOUT.value,
+                     "typical_dc_wiring": DrawingPageType.TYPICAL_DC_WIRING.value,
+                     "single_line_dc": DrawingPageType.TYPICAL_DC_WIRING.value,
+                     "dc_single_line_diagram": DrawingPageType.TYPICAL_DC_WIRING.value}.get(
                          canonical, DrawingPageType.OTHER.value)
         with self.connection() as db:
             cursor = db.execute("""

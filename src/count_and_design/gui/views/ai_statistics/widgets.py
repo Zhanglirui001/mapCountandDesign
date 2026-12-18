@@ -3,16 +3,84 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsScene,
+    QGraphicsView,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollBar,
     QVBoxLayout,
     QWidget,
 )
 
 from ....i18n import tr
+
+
+class _DrawingScrollBar(QScrollBar):
+    def wheelEvent(self, event) -> None:
+        event.accept()
+
+
+class DrawingPreview(QGraphicsView):
+    """Drawing canvas with wheel zoom and left-button panning."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self.setHorizontalScrollBar(_DrawingScrollBar(Qt.Orientation.Horizontal, self))
+        self.setVerticalScrollBar(_DrawingScrollBar(Qt.Orientation.Vertical, self))
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setBackgroundBrush(QBrush(QColor("#20242a")))
+
+    def fit_page(self) -> None:
+        if not self.sceneRect().isEmpty():
+            self.fitInView(self.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y() or event.pixelDelta().y()
+        if delta:
+            factor = 1.2 if delta > 0 else 1 / 1.2
+            self.scale(factor, factor)
+        event.accept()
+
+
+class PageImagePreview(DrawingPreview):
+    """A page image that fits the viewport until the user starts zooming."""
+
+    def __init__(self, pixmap: QPixmap, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fit_on_resize = True
+        policy = Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        self.setHorizontalScrollBarPolicy(policy)
+        self.setVerticalScrollBarPolicy(policy)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        image = self._scene.addPixmap(pixmap)
+        image.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
+        self._scene.setSceneRect(image.boundingRect())
+        self.fit_page()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._fit_on_resize:
+            self.fit_page()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self._fit_on_resize:
+            self.fit_page()
+
+    def wheelEvent(self, event) -> None:
+        if self._fit_on_resize and (event.angleDelta().y() or event.pixelDelta().y()):
+            self._fit_on_resize = False
+            policy = Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            self.setHorizontalScrollBarPolicy(policy)
+            self.setVerticalScrollBarPolicy(policy)
+        super().wheelEvent(event)
 
 
 def panel_header() -> tuple[QFrame, QLabel, QLabel]:

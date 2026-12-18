@@ -27,6 +27,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...i18n import tr
+from ...application.config import get_update_channel
+from .widgets import disable_combo_scroll
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -45,14 +47,14 @@ class UpdateCheckThread(QThread):
         self._owner: str = ""
         self._repo: str = ""
         self._token: str | None = None
-        self._channel: str = "stable"
+        self._channel: str = get_update_channel()
 
     def configure(self, owner: str, repo: str, token: str | None = None,
-                  channel: str = "stable") -> None:
+                  channel: str | None = None) -> None:
         self._owner = owner
         self._repo = repo
         self._token = token
-        self._channel = channel
+        self._channel = get_update_channel() if channel is None else channel
 
     def run(self) -> None:
         from ...application.updater import check_for_update
@@ -82,14 +84,14 @@ class FetchReleasesThread(QThread):
         self._owner: str = ""
         self._repo: str = ""
         self._token: str | None = None
-        self._channel: str = "stable"
+        self._channel: str = get_update_channel()
 
     def configure(self, owner: str, repo: str, token: str | None = None,
-                  channel: str = "stable") -> None:
+                  channel: str | None = None) -> None:
         self._owner = owner
         self._repo = repo
         self._token = token
-        self._channel = channel
+        self._channel = get_update_channel() if channel is None else channel
 
     def run(self) -> None:
         from ...application.updater import fetch_all_releases
@@ -1002,7 +1004,7 @@ class VersionManagerDialog(QDialog):
         from PySide6.QtWidgets import QComboBox
         from ...application.updater import get_update_channel
 
-        self._channel_combo = QComboBox()
+        self._channel_combo = disable_combo_scroll(QComboBox())
         self._channel_combo.addItem(
             tr("updater.channel_stable", "Stable (recommended)"), "stable"
         )

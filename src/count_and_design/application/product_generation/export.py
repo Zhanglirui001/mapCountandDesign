@@ -69,7 +69,7 @@ def export_to_xlsx(
     - "Semi Product" 工作表：semi_parts 列表
     - "Wire Length & Quantities" 工作表：线长与数量
     - "Products info" 工作表：产品信息
-    - "LYNX Cluster Length&Quantities" 工作表：LYNX 簇长度与数量
+    - "LYNX Total CAB Length&Quantities" 工作表：LYNX 簇长度与数量
     - 为每个 IBEX/LYNX 产品创建独立工作表
 
     工作簿文件名自动生成为：Project.name + "产品图纸" + MMDDYYYY + ".xlsx"
@@ -426,9 +426,9 @@ def export_to_xlsx(
         current_row += 1
 
     # =========================================================================
-    # LYNX Cluster Length&Quantities 工作表
+    # LYNX Total CAB Length&Quantities 工作表
     # =========================================================================
-    ws_cluster = wb.create_sheet("LYNX Cluster Length&Quantities")
+    ws_cluster = wb.create_sheet("LYNX Total CAB Length&Quantities")
     headers_cluster = [
         "LYNX Cluster",
         "Item",

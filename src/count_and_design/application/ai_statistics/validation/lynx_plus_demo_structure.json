@@ -1,0 +1,236 @@
+{
+  "project_type": "LYNX",
+  "scale": {
+    "pixels_per_inch": 250,
+    "feet_per_pixel": 0.63,
+    "feet_per_inch": 80
+  },
+  "length_identifiers": [
+    {
+      "name": "str",
+      "label": "Fs6a"
+    },
+    {
+      "name": "str_a",
+      "label": "BYD"
+    }
+  ],
+  "invs": [
+    {
+      "name": "INV1",
+      "page": 12,
+      "nodes": [
+        {
+          "name": "INV1-Node1",
+          "associated_box": "Cluster 1/Box 01",
+          "box_position": 0.0,
+          "ocr_string_count": 74,
+          "has_ocr_string_count": true,
+          "tracker_num": [
+            {
+              "tracker_type": "9-string",
+              "tracker_count": 5
+            },
+            {
+              "tracker_type": "13-string",
+              "tracker_count": 2
+            }
+          ],
+          "rows_crossed": 21,
+          "special_row": "2r",
+          "total_cab_length": {
+            "value": 23,
+            "is_auto": true
+          },
+          "total_horizontal_cab_length": {
+            "value": 12,
+            "is_auto": true
+          },
+          "total_vertical_cab_length": {
+            "value": 11,
+            "is_auto": true
+          },
+          "product_type": "3N*1+3S*1",
+          "rows": [
+            {
+              "name": "Row1",
+              "racking_entries": [
+                {
+                  "rackings": "3N",
+                  "offset": {
+                    "length_str": "12str"
+                  }
+                },
+                {
+                  "rackings": "3S",
+                  "offset": {
+                    "length_str": "1str_a"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "INV1-Node2",
+          "associated_box": "Cluster 1/Box 02",
+          "box_position": 0.0,
+          "ocr_string_count": 54,
+          "has_ocr_string_count": true,
+          "tracker_num": [
+            {
+              "tracker_type": "9-string",
+              "tracker_count": 6
+            },
+            {
+              "tracker_type": "13-string",
+              "tracker_count": 0
+            }
+          ],
+          "rows_crossed": 14,
+          "special_row": "",
+          "total_cab_length": {
+            "value": 18,
+            "is_auto": true
+          },
+          "total_horizontal_cab_length": {
+            "value": 10,
+            "is_auto": true
+          },
+          "total_vertical_cab_length": {
+            "value": 8,
+            "is_auto": true
+          },
+          "product_type": "3N*1+3S*1",
+          "rows": [
+            {
+              "name": "Row1",
+              "racking_entries": [
+                {
+                  "rackings": "3N",
+                  "offset": {
+                    "length_str": "12str"
+                  }
+                },
+                {
+                  "rackings": "3S",
+                  "offset": {
+                    "length_str": "1str_a"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "INV2",
+      "page": 13,
+      "nodes": [
+        {
+          "name": "INV2-Node1",
+          "associated_box": "Cluster 2/Box 01",
+          "box_position": 0.0,
+          "ocr_string_count": 72,
+          "has_ocr_string_count": true,
+          "tracker_num": [
+            {
+              "tracker_type": "9-string",
+              "tracker_count": 8
+            },
+            {
+              "tracker_type": "13-string",
+              "tracker_count": 0
+            }
+          ],
+          "rows_crossed": 19,
+          "special_row": "1r",
+          "total_cab_length": {
+            "value": 20,
+            "is_auto": true
+          },
+          "total_horizontal_cab_length": {
+            "value": 12,
+            "is_auto": true
+          },
+          "total_vertical_cab_length": {
+            "value": 8,
+            "is_auto": true
+          },
+          "product_type": "3N*1+3S*1",
+          "rows": [
+            {
+              "name": "Row1",
+              "racking_entries": [
+                {
+                  "rackings": "3N",
+                  "offset": {
+                    "length_str": "12str"
+                  }
+                },
+                {
+                  "rackings": "3S",
+                  "offset": {
+                    "length_str": "1str_a"
+                  }
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "INV2-Node2",
+          "associated_box": "Cluster 2/Box 02",
+          "box_position": 0.0,
+          "ocr_string_count": 247,
+          "has_ocr_string_count": true,
+          "tracker_num": [
+            {
+              "tracker_type": "9-string",
+              "tracker_count": 0
+            },
+            {
+              "tracker_type": "13-string",
+              "tracker_count": 19
+            }
+          ],
+          "rows_crossed": 32,
+          "special_row": "3r",
+          "total_cab_length": {
+            "value": 45,
+            "is_auto": true
+          },
+          "total_horizontal_cab_length": {
+            "value": 28,
+            "is_auto": false
+          },
+          "total_vertical_cab_length": {
+            "value": 16,
+            "is_auto": true
+          },
+          "product_type": "3N*1+3S*1",
+          "rows": [
+            {
+              "name": "Row1",
+              "racking_entries": [
+                {
+                  "rackings": "3N",
+                  "offset": {
+                    "length_str": "12str"
+                  }
+                },
+                {
+                  "rackings": "3S",
+                  "offset": {
+                    "length_str": "1str_a"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

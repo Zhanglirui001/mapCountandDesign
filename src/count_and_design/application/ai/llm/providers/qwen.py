@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ..deadline import request_timeout
+
 import base64
 from collections.abc import Sequence
 from threading import Lock
@@ -35,7 +37,7 @@ class QwenLlmProvider:
             response = requests.get(
                 self._config.models_url,
                 headers=self._auth_headers(),
-                timeout=self._config.model_probe_timeout,
+                timeout=request_timeout(self._config.model_probe_timeout),
             )
         except requests.RequestException as exc:
             raise LlmServiceError(
@@ -267,7 +269,7 @@ class QwenLlmProvider:
                 url or self._config.chat_completions_url,
                 json=body,
                 headers=self._auth_headers(),
-                timeout=self._config.timeout,
+                timeout=request_timeout(self._config.timeout),
             )
         except requests.RequestException as exc:
             raise LlmServiceError(f"LLM request failed: {exc}") from exc

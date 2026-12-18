@@ -31,12 +31,14 @@ class TabCoordinator:
         self._product_preset_service = product_preset_service
         self._emit_state = emit_state
         self._on_project_edited = on_project_edited
+        self._tab_revisions: dict[int, tuple[int, str]] = {}
 
     def synchronize(
         self,
         project: Project,
         version_manager: VersionManager,
     ) -> None:
+        self.invalidate_tab_refreshes()
         self._product_preset_service.ensure_default_lynx_preset(project)
         self._product_preset_service.sync_product_presets_from_rackings(
             project
@@ -53,7 +55,11 @@ class TabCoordinator:
         self._history_tab.set_version_manager(version_manager)
         self._emit_state()
 
-    def refresh_tab(self, index: int) -> None:
+    def invalidate_tab_refreshes(self) -> None:
+        self._tab_revisions.clear()
+
+    def refresh_tab(self, index: int, revision: tuple[int, str]) -> None:
         tabs = (*self._editable_tabs, self._history_tab)
-        if 0 <= index < len(tabs):
+        if 0 <= index < len(tabs) and self._tab_revisions.get(index) != revision:
             tabs[index].refresh()
+            self._tab_revisions[index] = revision

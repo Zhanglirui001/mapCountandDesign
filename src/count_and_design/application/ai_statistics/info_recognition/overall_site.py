@@ -3,14 +3,30 @@
 YOLO first locates the target table bounding boxes. A plausible weak INV box
 is included before MinerU is used as a result-driven fallback. Crops from
 Agent1's high-resolution PNG are sent to a vision model for schema-constrained
-extraction: GLM through OpenRouter by default (``*_glm`` strategies), or
-Claude on Bedrock (``*_claude`` strategies).
+extraction through OpenRouter. ``yolo_glm`` locates with YOLO and falls
+back to MinerU. ``mineru_glm`` locates with MinerU only.
 """
 
 from __future__ import annotations
 
+from count_and_design.application.config import ExecutionConfig
+
+from count_and_design.application.config import RecognitionTimeouts
+from count_and_design.application.ai.llm.deadline import recognition_deadline, request_timeout
+
+from count_and_design.application.config import (
+    Agent2RuntimeConfig,
+    GeometryConfig,
+    OpenRouterLlmConfig,
+    OverallSiteExtractionConfig,
+)
+
+
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextvars import copy_context
 from dataclasses import dataclass, field, replace
+from threading import Lock, Event
 import hashlib
 from io import BytesIO
 import json
@@ -37,39 +53,28 @@ from count_and_design.application.ai import (
     bundled_yolo_model_dir,
 )
 from count_and_design.application.ai.llm.providers import (
-    BedrockLlmProvider,
     OpenRouterLlmProvider,
 )
 from count_and_design.application.ai.yolo.runtime import resolve_yolo_model_path
-from count_and_design.application.config import (
-    BedrockLlmConfig,
-    OpenRouterLlmConfig,
-    OverallSiteExtractionConfig,
-)
 from count_and_design.application.image_transport import (
     compress_image_for_bedrock,
 )
+from ..counts import Count, parse_count, sum_counts
 
 logger = logging.getLogger(__name__)
 
 EXTRACTION_SCOPE = "overall_site_tracker_fields_and_inv_summary"
-STRATEGY_MINERU_CLAUDE = "mineru_claude"
-STRATEGY_YOLO_CLAUDE = "yolo_claude"
 STRATEGY_MINERU_GLM = "mineru_glm"
 STRATEGY_YOLO_GLM = "yolo_glm"
 _STRATEGIES = (
     STRATEGY_YOLO_GLM,
     STRATEGY_MINERU_GLM,
-    STRATEGY_YOLO_CLAUDE,
-    STRATEGY_MINERU_CLAUDE,
 )
 _OVERALL_YOLO_LABELS = frozenset({"inv_tree", "tracker_table"})
 # Match the overall_schedule yolov26s model's 1280px input; boxes are
 # mapped back to the original high-resolution page.
-_YOLO_DETECT_MAX_SIDE = 1280
-_INV_RECOVERY_IOU = 0.3
-_MAX_INV_RECOVERY_TABLES = 3
-_JSON_EXTRACTION_ATTEMPTS = 2
+
+
 _JSON_RETRY_INSTRUCTION = """CORRECTION: Your previous response could not be parsed as a complete JSON object.
 Return the entire response again as strict JSON only. Close every string, array,
 and object; do not use markdown fences or add commentary."""
@@ -83,6 +88,9 @@ _LOGGABLE_JSON_KEYS = frozenset(
         "column_index",
         "module_model",
         "module_stc_dc_rating_w",
+        "modules_per_string",
+        "racking_system",
+        "row_to_row_spacing",
         "string_count",
         "num_str",
         "num_str_details",
@@ -92,11 +100,12 @@ _LOGGABLE_JSON_KEYS = frozenset(
     }
 )
 SYSTEM_PROMPT = """You extract structured verification data from table images cropped from an overall site layout engineering drawing.
+The request has a short 60-second time limit. Read quickly and output the complete required JSON immediately; avoid extended reasoning.
 Return only valid JSON. Start with { and end with }.
 Do not include thinking, analysis, markdown fences, or commentary."""
 
 USER_PROMPT_TEMPLATE = """The attached image contains one or more table crops from a single overall_site_layout drawing page. A layout detector supplied only their coordinates; do all reading from the image. Extract two independent result groups:
-1. Tracker OCR summary fields from the SYSTEMS SPECIFICATIONS table.
+1. Tracker OCR summary fields from the system specifications or equivalent project summary table.
 2. Equipment identifiers from the summary or equipment table used to build the INV tree.
 
 Output contract:
@@ -105,14 +114,36 @@ Output contract:
 - Do not return per-INV string-count columns or inv_rows. Extract only the
   identifier list for inv_list; ignore MODULE STRINGS / STRINGS columns to the
   right of each identifier.
-- Agent4 deterministically converts this response to {"tracker_totals":[{"tracker_type":"<N>-string","power_counts":{"<rating>W":<integer>},"total":<integer>}],"grand_total":<integer>}. It derives those values from module_stc_dc_rating_w plus num_str_details.count. Therefore every visible physical module column and every numbered STR/STRING count cell must be preserved exactly once. Do not calculate or emit agent4 totals yourself.
+- Agent4 deterministically converts this response to {"tracker_totals":[{"tracker_type":"<N>-string","power_counts":{"<rating>W":<number>},"total":<number>}],"grand_total":<number>}. Counts may be integers or decimals. Preserve visible decimal counts exactly; never round or truncate them. It derives those values from module_stc_dc_rating_w plus num_str_details.count. Therefore every visible physical module column and every numbered STR/STRING count cell must be preserved exactly once. Do not calculate or emit agent4 totals yourself.
 - Use JSON null/[] for unreadable or absent values; never guess. Put a concise warning in warnings when a target table or required value is not visible.
 
 Tracker OCR summary interpretation:
-- MODULE MODEL is a row label. Every value cell in that row is a separate module/model column.
+- Match rows by engineering meaning, their values and table context, not exact
+  left-hand label spelling or a fixed table title. The labels and synonyms below
+  are examples, not an exhaustive whitelist. Allow project-specific wording,
+  abbreviations, punctuation, capitalization and line wrapping. Preserve the
+  original visible row label (including units) in label and evidence in source;
+  use the stable JSON field keys below regardless of source wording.
+- MODULE MODEL (also PV module/panel model or equivalent) identifies the
+  module/model columns. Every physical value cell is a separate column.
 - For each module/model column, read values from the same column for:
   - MODULE STC DC RATING (W): module wattage. Add W suffix when the OCR value is a bare number.
   - STRING COUNT: total string count for that module/model column.
+  - modules_per_string: number of series-connected modules in one electrical
+    string. Examples include MODULES PER STRING, MODULES/STRING, PANELS PER
+    STRING, MODS/STR or equivalent wording. Do not confuse it with total module
+    count, string count, or the number of strings per tracker.
+  - racking_system: support/tracker system name, manufacturer/model and visible
+    configuration, such as RACKING SYSTEM, TRACKER SYSTEM, MOUNTING SYSTEM or
+    equivalent wording. Preserve the complete text, including multiple lines
+    such as GAMECHANGE 1P TRACKER (1 PORTRAIT); ATI is also a valid value.
+  - row_to_row_spacing: spacing/pitch between adjacent tracker rows. Examples
+    include ROW-TO-ROW SPACING, ROW SPACING, ROW PITCH, TRACKER PITCH or
+    equivalent wording. Preserve decimal precision and the original unit in
+    label/value/source (L.F. denotes linear feet); do not convert units or
+    substitute GCR, module spacing or clearance for a row pitch. If the
+    engineering meaning or units are ambiguous, retain the visible evidence
+    and add a warning rather than inventing a value or unit.
   - Num-STR: all rows whose label starts with a number followed by STR or
     STRING. The words after STR/STRING are project-specific descriptors and
     must not control whether the row is extracted. For example, treat 18-STR,
@@ -126,6 +157,10 @@ Tracker OCR summary interpretation:
 - Preserve every physical module/model column from left to right. Never merge
   columns, even when MODULE MODEL and MODULE STC DC RATING are identical;
   downstream code assigns a unique column_id to each list item.
+- A genuinely merged value cell spanning several module columns, such as
+  RACKING SYSTEM=ATI, applies to each column it visibly spans: repeat that
+  shared field value and evidence in those items. It does not create another
+  module column. Blank separate cells must not be filled from their neighbor.
 - First count the physical value columns using MODULE MODEL, MODULE STC DC
   RATING (W), STRING COUNT, and the numbered STR/STRING rows as anchors.
   Return that count as detected_module_column_count. Then return exactly that
@@ -187,6 +222,24 @@ Required JSON schema:
       "string_count": {{
         "label": "STRING COUNT",
         "meaning": "total string count",
+        "value": string|null,
+        "source": string|null
+      }},
+      "modules_per_string": {{
+        "label": "<original row label, including units if present>",
+        "meaning": "number of modules in one electrical string",
+        "value": string|null,
+        "source": string|null
+      }},
+      "racking_system": {{
+        "label": "<original row label>",
+        "meaning": "tracker/support system and configuration",
+        "value": string|null,
+        "source": string|null
+      }},
+      "row_to_row_spacing": {{
+        "label": "<original row label, including units>",
+        "meaning": "spacing/pitch between adjacent tracker rows",
         "value": string|null,
         "source": string|null
       }},
@@ -268,6 +321,7 @@ def _run_cancellable(
     if is_cancelled is None:
         return operation()
 
+    poll_interval = ExecutionConfig.from_env().agent2_cancel_poll_interval_seconds
     result_queue: Queue[tuple[bool, Any]] = Queue(maxsize=1)
 
     def invoke() -> None:
@@ -276,11 +330,11 @@ def _run_cancellable(
         except Exception as exc:
             result_queue.put((False, exc))
 
-    Thread(target=invoke, name="agent2-provider-call", daemon=True).start()
+    Thread(target=copy_context().run, args=(invoke,), name="agent2-provider-call", daemon=True).start()
     while True:
         _raise_if_cancelled(is_cancelled)
         try:
-            succeeded, value = result_queue.get(timeout=0.05)
+            succeeded, value = result_queue.get(timeout=poll_interval)
         except Empty:
             continue
         if succeeded:
@@ -296,6 +350,18 @@ class TrackerFieldValue:
     meaning: str
     value: str | None = None
     source: str | None = None
+
+
+# Stable result fields and display metadata, not deployment settings.
+TRACKER_PARAMETER_METADATA = {
+    "modules_per_string": ("MODULES PER STRING", "number of modules in one electrical string"),
+    "racking_system": ("RACKING SYSTEM", "tracker/support system and configuration"),
+    "row_to_row_spacing": ("ROW-TO-ROW SPACING", "spacing/pitch between adjacent tracker rows"),
+}
+
+
+def _empty_tracker_parameter(key: str) -> TrackerFieldValue:
+    return TrackerFieldValue(*TRACKER_PARAMETER_METADATA[key])
 
 
 @dataclass(frozen=True)
@@ -326,6 +392,12 @@ class TrackerOcrFields:
     string_count: TrackerFieldValue
     num_str: TrackerFieldValue
     num_str_details: tuple[NumStrDetail, ...] = ()
+    modules_per_string: TrackerFieldValue = field(
+        default_factory=lambda: _empty_tracker_parameter("modules_per_string"))
+    racking_system: TrackerFieldValue = field(
+        default_factory=lambda: _empty_tracker_parameter("racking_system"))
+    row_to_row_spacing: TrackerFieldValue = field(
+        default_factory=lambda: _empty_tracker_parameter("row_to_row_spacing"))
 
 
 @dataclass(frozen=True)
@@ -351,6 +423,11 @@ class _PreparedOverallPage:
     table_image: bytes
     table_bboxes: list[list[int]]
     table_bbox_labels: list[str]
+
+
+@dataclass(frozen=True)
+class _DeferredMineruLocation:
+    meta: dict[str, Any]
 
 
 def build_agent4_input(
@@ -408,7 +485,7 @@ def build_agent4_input(
 
     column_ids = [column["column_id"] for column in module_columns]
     tracker_totals: list[dict[str, Any]] = []
-    column_tracker_totals: dict[str, int] = {key: 0 for key in column_ids}
+    column_tracker_totals: dict[str, Count] = {key: 0 for key in column_ids}
     column_has_tracker_count: set[str] = set()
     grand_total = 0
     has_grand_total = False
@@ -419,15 +496,15 @@ def build_agent4_input(
             for column_id in column_ids
         }
         valid_counts = [
-            value for value in module_counts.values() if isinstance(value, int)
+            value for value in module_counts.values() if isinstance(value, (int, float))
         ]
         for column_id, value in module_counts.items():
-            if isinstance(value, int):
-                column_tracker_totals[column_id] += value
+            if isinstance(value, (int, float)):
+                column_tracker_totals[column_id] = sum_counts((column_tracker_totals[column_id], value))
                 column_has_tracker_count.add(column_id)
-        total = sum(valid_counts) if valid_counts else {}
+        total = sum_counts(valid_counts) if valid_counts else {}
         if valid_counts:
-            grand_total += sum(valid_counts)
+            grand_total = sum_counts((grand_total, sum_counts(valid_counts)))
             has_grand_total = True
         tracker_totals.append(
             {
@@ -445,12 +522,12 @@ def build_agent4_input(
     valid_string_counts = [
         column["string_count"]
         for column in module_columns
-        if isinstance(column["string_count"], int)
+        if isinstance(column["string_count"], (int, float))
     ]
     return {
         "module_columns": module_columns,
         "string_count_total": (
-            sum(valid_string_counts) if valid_string_counts else {}
+            sum_counts(valid_string_counts) if valid_string_counts else {}
         ),
         "tracker_totals": tracker_totals,
         "grand_total": grand_total if has_grand_total else {},
@@ -489,13 +566,13 @@ def build_agent4_validation_input(
     }
     tracker_totals: list[dict[str, Any]] = []
     for tracker_total in review_payload["tracker_totals"]:
-        power_counts: dict[str, int] = {}
+        power_counts: dict[str, Count] = {}
         module_counts = tracker_total.get("module_counts", {})
         if isinstance(module_counts, Mapping):
             for column_id, count in module_counts.items():
                 power = power_by_column.get(column_id)
-                if power and isinstance(count, int):
-                    power_counts[power] = power_counts.get(power, 0) + count
+                if power and isinstance(count, (int, float)):
+                    power_counts[power] = sum_counts((power_counts.get(power, 0), count))
         tracker_totals.append(
             {
                 "tracker_type": tracker_total["tracker_type"],
@@ -519,29 +596,33 @@ class Agent2OverallSiteRecognizer:
         mineru: MinerUOcrService | None = None,
         *,
         config: OverallSiteExtractionConfig | None = None,
-        bedrock: BedrockLlmProvider | None = None,
+        bedrock: OpenRouterLlmProvider | None = None,
         glm: OpenRouterLlmProvider | None = None,
         overall_schedule_detector: OnnxRuntimeYoloDetector | None = None,
+        preprocess_dir: str = "",
     ) -> None:
         self.config = config or OverallSiteExtractionConfig.from_env()
+        self._timeouts = RecognitionTimeouts.from_env()
         self.mineru = mineru or MinerUOcrService()
         self.bedrock = bedrock
         self.glm = glm
         self._overall_schedule_detector = overall_schedule_detector
+        self._detector_lock = Lock()
+        self._preprocess_dir = preprocess_dir
 
-    def _vision_llm(self) -> BedrockLlmProvider | OpenRouterLlmProvider:
+    def _vision_llm(self) -> OpenRouterLlmProvider:
         """Return the configured vision provider for table extraction."""
 
-        if self.config.uses_glm:
-            if self.glm is not None:
-                return self.glm
-            return OpenRouterLlmProvider(
-                replace(
-                    OpenRouterLlmConfig.from_env(),
-                    model=self.config.openrouter_model,
-                )
+        if self.glm is not None:
+            return self.glm
+        if self.bedrock is not None:
+            return self.bedrock
+        return OpenRouterLlmProvider(
+            replace(
+                OpenRouterLlmConfig.from_env(),
+                model=self.config.openrouter_model,
             )
-        return self.bedrock or BedrockLlmProvider(BedrockLlmConfig.from_env())
+        )
 
     def recognize_page(
         self,
@@ -551,6 +632,10 @@ class Agent2OverallSiteRecognizer:
         on_progress: Callable[[int, int], None] | None = None,
         is_cancelled: Agent2CancellationCheck | None = None,
     ) -> OverallSiteExtraction:
+        return self._recognize_page(page_number, png_bytes,
+            on_progress=on_progress, is_cancelled=is_cancelled)
+
+    def _recognize_page(self, page_number, png_bytes, *, on_progress=None, is_cancelled=None):
         _raise_if_cancelled(is_cancelled)
         if page_number <= 0:
             raise Agent2OverallSiteError("Page number must be positive.")
@@ -617,137 +702,159 @@ class Agent2OverallSiteRecognizer:
         *,
         decoded: Image.Image | None = None,
         is_cancelled: Agent2CancellationCheck | None = None,
+        defer_mineru: bool = False,
     ) -> tuple[Sequence[dict[str, Any]], dict[str, Any]]:
-        strategy = self.config.strategy.casefold()
-        if strategy.startswith("mineru"):
-            started = perf_counter()
-            layout = self._run_mineru(
-                page_number,
-                png_bytes,
-                is_cancelled=is_cancelled,
-            )
-            return layout.content_list, {
-                "table_bbox_source": "mineru",
-                "yolo_seconds": 0.0,
-                "mineru_seconds": round(perf_counter() - started, 3),
-                "yolo_confidence": None,
-            }
-        if not strategy.startswith("yolo"):
-            raise Agent2OverallSiteError(
-                f"Unknown Agent2 table strategy: {self.config.strategy!r}. "
-                f"Expected one of: {', '.join(repr(name) for name in _STRATEGIES)}."
-            )
+        with recognition_deadline(self._timeouts.agent2_table_location):
+            if self._preprocess_dir:
+                from ..preprocessing import read_preprocessed
+                cached = read_preprocessed(self._preprocess_dir, page_number, png_bytes, kind="overall")
+                if cached.get("config") == self.config and "location" in cached:
+                    content, meta = cached["location"]
+                    return content, {**meta, "preprocessed": True,
+                                     "preparation_timings": cached.get("timings", [])}
+            strategy = self.config.strategy.casefold()
+            if strategy.startswith("mineru"):
+                if defer_mineru:
+                    return _DeferredMineruLocation({"table_bbox_source": "mineru",
+                        "yolo_seconds": 0.0, "yolo_confidence": None})
+                started = perf_counter()
+                layout = self._parse_mineru(
+                    page_number,
+                    png_bytes,
+                    is_cancelled=is_cancelled,
+                )
+                return layout.content_list, {
+                    "table_bbox_source": "mineru",
+                    "yolo_seconds": 0.0,
+                    "mineru_seconds": round(perf_counter() - started, 3),
+                    "yolo_confidence": None,
+                }
+            if not strategy.startswith("yolo"):
+                raise Agent2OverallSiteError(
+                    f"Unknown Agent2 table strategy: {self.config.strategy!r}. "
+                    f"Expected one of: {', '.join(repr(name) for name in _STRATEGIES)}."
+                )
 
-        yolo_started = perf_counter()
-        detections: Sequence[DetectionResult] = ()
-        yolo_error = ""
-        page_image = decoded
-        try:
-            if page_image is None:
-                with Image.open(BytesIO(png_bytes)) as loaded:
-                    page_image = loaded.convert("RGB")
-            detector = self._schedule_detector()
-            detect_image, scale_x, scale_y = _downscale_decoded(
-                page_image,
-                _yolo_detect_max_side(detector),
+            yolo_started = perf_counter()
+            detections: Sequence[DetectionResult] = ()
+            yolo_error = ""
+            page_image = decoded
+            detect_image = None
+            try:
+                if page_image is None:
+                    with Image.open(BytesIO(png_bytes)) as loaded:
+                        page_image = loaded.convert("RGB")
+                detector = self._schedule_detector()
+                detect_image, scale_x, scale_y = _downscale_decoded(
+                    page_image,
+                    _yolo_detect_max_side(detector),
+                )
+                candidate_confidence = min(
+                    self.config.yolo_detection_confidence,
+                    self.config.yolo_weak_inv_confidence,
+                )
+                _raise_if_cancelled(is_cancelled)
+                detections = detector.detect(detect_image, confidence=candidate_confidence)
+                _raise_if_cancelled(is_cancelled)
+                if scale_x != 1.0 or scale_y != 1.0:
+                    detections = _scale_detections(detections, scale_x, scale_y)
+            except Agent2Cancelled:
+                raise
+            except Exception as exc:
+                # A missing/corrupt local model must not remove the established
+                # MinerU path from production.
+                yolo_error = str(exc)
+            finally:
+                if detect_image is not None and detect_image is not page_image:
+                    detect_image.close()
+            yolo_seconds = round(perf_counter() - yolo_started, 3)
+            image_width, image_height = (
+                page_image.size if page_image is not None else (0, 0)
             )
-            candidate_confidence = min(
-                self.config.yolo_detection_confidence,
-                self.config.yolo_weak_inv_confidence,
-            )
-            detections = _run_cancellable(
-                lambda: detector.detect(
-                    detect_image,
-                    confidence=candidate_confidence,
-                ),
-                is_cancelled,
-            )
-            if scale_x != 1.0 or scale_y != 1.0:
-                detections = _scale_detections(detections, scale_x, scale_y)
-        except Agent2Cancelled:
-            raise
-        except Exception as exc:
-            # A missing/corrupt local model must not remove the established
-            # MinerU path from production.
-            yolo_error = str(exc)
-        yolo_seconds = round(perf_counter() - yolo_started, 3)
-        image_width, image_height = (
-            page_image.size if page_image is not None else (0, 0)
-        )
-        selected, best_confidence, weak_labels = _select_overall_yolo_tables(
-            detections,
-            min_confidence=self.config.yolo_fallback_confidence,
-            weak_inv_confidence=self.config.yolo_weak_inv_confidence,
-            image_width=image_width,
-            image_height=image_height,
-        )
-        logger.info(
-            "agent2.yolo page=%d seconds=%.3f detections=%d selected=%d "
-            "best_confidence=%s error=%s",
-            page_number,
-            yolo_seconds,
-            len(detections),
-            len(selected),
-            None if best_confidence is None else round(best_confidence, 3),
-            yolo_error or "-",
-        )
-        if selected:
-            if image_width <= 0:
-                with Image.open(BytesIO(png_bytes)) as source:
-                    image_width, image_height = source.size
-            table_content = _detections_to_table_content(
-                _expand_yolo_detections(
-                    selected,
-                    image_width=image_width,
-                    image_height=image_height,
-                    expansion_ratio=self.config.yolo_bbox_expansion_ratio,
-                ),
+            if decoded is None and page_image is not None:
+                page_image.close()
+            selected, best_confidence, weak_labels = _select_overall_yolo_tables(
+                detections,
+                min_confidence=self.config.yolo_fallback_confidence,
+                weak_inv_confidence=self.config.yolo_weak_inv_confidence,
                 image_width=image_width,
                 image_height=image_height,
             )
-            return table_content, {
-                "table_bbox_source": "yolo",
-                "yolo_seconds": yolo_seconds,
-                "mineru_seconds": 0.0,
-                "yolo_confidence": best_confidence,
-                "yolo_labels": [item.label for item in selected],
-                "weak_yolo_labels": weak_labels,
-                "yolo_bbox_expansion_ratio": self.config.yolo_bbox_expansion_ratio,
-            }
-
-        mineru_started = perf_counter()
-        try:
-            layout = self._run_mineru(
+            logger.info(
+                "agent2.yolo page=%d seconds=%.3f detections=%d selected=%d "
+                "best_confidence=%s error=%s",
                 page_number,
-                png_bytes,
-                is_cancelled=is_cancelled,
+                yolo_seconds,
+                len(detections),
+                len(selected),
+                None if best_confidence is None else round(best_confidence, 3),
+                yolo_error or "-",
             )
-        except Agent2Cancelled:
-            raise
-        except Exception as exc:
-            confidence_detail = (
-                "no known table detection"
-                if best_confidence is None
-                else f"best confidence {best_confidence:.1%}"
-            )
-            yolo_detail = f"; YOLO failed: {yolo_error}" if yolo_error else ""
-            raise Agent2OverallSiteError(
-                "YOLO did not provide an overall-layout table bounding box "
-                f"above the configured {self.config.yolo_fallback_confidence:.1%} "
-                f"threshold ({confidence_detail}){yolo_detail}; "
-                f"MinerU fallback also failed: {exc}"
-            ) from exc
-        meta: dict[str, Any] = {
-            "table_bbox_source": "mineru",
-            "yolo_seconds": yolo_seconds,
-            "mineru_seconds": round(perf_counter() - mineru_started, 3),
-            "yolo_confidence": best_confidence,
-        }
-        if yolo_error:
-            meta["yolo_error"] = yolo_error
-        return layout.content_list, meta
+            if selected:
+                if image_width <= 0:
+                    with Image.open(BytesIO(png_bytes)) as source:
+                        image_width, image_height = source.size
+                table_content = _detections_to_table_content(
+                    _expand_yolo_detections(
+                        selected,
+                        image_width=image_width,
+                        image_height=image_height,
+                        expansion_ratio=self.config.yolo_bbox_expansion_ratio,
+                    ),
+                    image_width=image_width,
+                    image_height=image_height,
+                )
+                return table_content, {
+                    "table_bbox_source": "yolo",
+                    "yolo_seconds": yolo_seconds,
+                    "mineru_seconds": 0.0,
+                    "yolo_confidence": best_confidence,
+                    "yolo_labels": [item.label for item in selected],
+                    "weak_yolo_labels": weak_labels,
+                    "yolo_bbox_expansion_ratio": self.config.yolo_bbox_expansion_ratio,
+                }
+
+            if defer_mineru:
+                return _DeferredMineruLocation({"table_bbox_source": "mineru", "yolo_seconds": yolo_seconds,
+                    "yolo_confidence": best_confidence, **({"yolo_error": yolo_error} if yolo_error else {})})
+            mineru_started = perf_counter()
+            try:
+                layout = self._parse_mineru(
+                    page_number,
+                    png_bytes,
+                    is_cancelled=is_cancelled,
+                )
+            except Agent2Cancelled:
+                raise
+            except Exception as exc:
+                confidence_detail = (
+                    "no known table detection"
+                    if best_confidence is None
+                    else f"best confidence {best_confidence:.1%}"
+                )
+                yolo_detail = f"; YOLO failed: {yolo_error}" if yolo_error else ""
+                raise Agent2OverallSiteError(
+                    "YOLO did not provide an overall-layout table bounding box "
+                    f"above the configured {self.config.yolo_fallback_confidence:.1%} "
+                    f"threshold ({confidence_detail}){yolo_detail}; "
+                    f"MinerU fallback also failed: {exc}"
+                ) from exc
+            meta: dict[str, Any] = {
+                "table_bbox_source": "mineru",
+                "yolo_seconds": yolo_seconds,
+                "mineru_seconds": round(perf_counter() - mineru_started, 3),
+                "yolo_confidence": best_confidence,
+            }
+            if yolo_error:
+                meta["yolo_error"] = yolo_error
+            return layout.content_list, meta
+
 
     def _schedule_detector(self) -> OnnxRuntimeYoloDetector:
+        with self._detector_lock:
+            return self._get_schedule_detector()
+
+    def _get_schedule_detector(self) -> OnnxRuntimeYoloDetector:
         if self._overall_schedule_detector is None:
             model_path = resolve_yolo_model_path(
                 bundled_yolo_model_dir(),
@@ -757,6 +864,7 @@ class Agent2OverallSiteRecognizer:
             detector = OnnxRuntimeYoloDetector(
                 model_path,
                 confidence=self.config.yolo_detection_confidence,
+                max_det=self.config.yolo_max_det,
                 source=f"onnxruntime:{OVERALL_SCHEDULE_MODEL_TYPE}",
             )
             # Agent2 shares the GUI process with Qt. Saturating every CPU
@@ -912,7 +1020,7 @@ class Agent2OverallSiteRecognizer:
             table_content,
             decoded.width,
             decoded.height,
-        )[:_MAX_INV_RECOVERY_TABLES]
+        )[:Agent2RuntimeConfig.from_env().agent2_max_inv_recovery_tables]
         locate_meta = {
             **locate_meta,
             "mineru_seconds": round(perf_counter() - mineru_started, 3),
@@ -984,8 +1092,20 @@ class Agent2OverallSiteRecognizer:
         *,
         on_progress: Callable[[int, int], None] | None = None,
         is_cancelled: Agent2CancellationCheck | None = None,
+        on_partial: Callable | None = None,
+        consolidate: bool = True,
     ) -> tuple[OverallSiteExtraction, ...]:
         page_numbers = sorted(page_images)
+        progress_lock = Lock()
+        progress_done = 0
+        callback = on_progress
+        def progress(_done, _total):
+            nonlocal progress_done
+            with progress_lock:
+                progress_done += 1
+                if callback:
+                    callback(progress_done, len(page_numbers) * 2)
+        on_progress = progress
         if len(page_numbers) == 1:
             page_number = page_numbers[0]
 
@@ -993,14 +1113,22 @@ class Agent2OverallSiteRecognizer:
                 if on_progress is not None:
                     on_progress(step, 2)
 
-            results = [
-                self.recognize_page(
+            try:
+                result = self.recognize_page(
                     page_number,
                     page_images[page_number],
                     on_progress=report,
                     is_cancelled=is_cancelled,
                 )
-            ]
+            except Agent2Cancelled:
+                raise
+            except Exception as exc:
+                logger.warning("Agent2 failed on page %d", page_number, exc_info=True)
+                result = _failed_page_extraction(page_number, exc, action="recognition")
+                if on_partial is not None:
+                    on_partial((result,))
+                raise Agent2OverallSiteError(result.warnings[0]) from exc
+            results = [result]
         else:
             prepared = self._prepare_all_overall_pages(
                 page_images,
@@ -1011,63 +1139,173 @@ class Agent2OverallSiteRecognizer:
                 prepared,
                 on_progress=on_progress,
                 is_cancelled=is_cancelled,
+                on_partial=on_partial,
             )
         _raise_if_cancelled(is_cancelled)
+        if results and all(result.raw.get("extraction_status") == "failed" for result in results):
+            raise Agent2OverallSiteError("\n".join(result.warnings[0] for result in results))
+        if not consolidate or any(result.raw.get("extraction_status") == "failed" for result in results):
+            return tuple(results)
         return _consolidate_duplicate_overall_pages(
             results,
             page_images=page_images,
         )
 
     def _prepare_all_overall_pages(
-        self,
-        page_images: Mapping[int, bytes],
-        *,
-        on_progress: Callable[[int, int], None] | None = None,
-        is_cancelled: Agent2CancellationCheck | None = None,
-    ) -> list[_PreparedOverallPage]:
-        """Locate and crop every page before any vision extraction runs."""
+        self, page_images, *, on_progress=None, is_cancelled=None,
+    ):
+        """Release local workers/bitmaps during MinerU and pending PDF renders."""
 
-        page_numbers = sorted(page_images)
-        total = len(page_numbers) * 2
-        prepared: list[_PreparedOverallPage] = []
-        for index, page_number in enumerate(page_numbers):
+        _agent2_runtime_config = Agent2RuntimeConfig.from_env()
+        from ..element_recognition.pipeline import submit_page
+        poll_interval = ExecutionConfig.from_env().agent2_prepare_poll_interval_seconds
+        numbers = sorted(page_images)
+        ready = Queue()
+        stopped = Event()
+        local_pool = ThreadPoolExecutor(max_workers=_agent2_runtime_config.agent2_prepare_workers,
+                                        thread_name_prefix="agent2-prepare")
+        mineru_pool = ThreadPoolExecutor(max_workers=_agent2_runtime_config.agent2_mineru_workers,
+                                         thread_name_prefix="agent2-mineru")
+        def prepare(number):
             _raise_if_cancelled(is_cancelled)
-            png_bytes = page_images[page_number]
-            with Image.open(BytesIO(png_bytes)) as loaded:
-                decoded = loaded.convert("RGB")
-            table_content, locate_meta = self._locate_table_content(
-                page_number,
-                png_bytes,
-                decoded=decoded,
-                is_cancelled=is_cancelled,
-            )
-            table_image, table_bboxes, table_bbox_labels = _crop_detected_tables(
-                decoded,
-                table_content,
-            )
-            prepared.append(
-                _PreparedOverallPage(
-                    page_number=page_number,
-                    png_bytes=png_bytes,
-                    decoded=decoded,
-                    table_content=table_content,
-                    locate_meta=locate_meta,
-                    table_image=table_image,
-                    table_bboxes=table_bboxes,
-                    table_bbox_labels=table_bbox_labels,
-                )
-            )
-            if on_progress is not None:
-                on_progress(index + 1, total)
-        return prepared
+            decoded = None
+            try:
+                image = page_images[number]
+                with Image.open(BytesIO(image)) as source:
+                    decoded = source.convert("RGB")
+                location = self._locate_table_content(number, image, decoded=decoded,
+                    is_cancelled=is_cancelled, defer_mineru=True)
+                if isinstance(location, _DeferredMineruLocation):
+                    decoded.close()
+                    decoded = None
+                    started = perf_counter()
+                    future = mineru_pool.submit(self._run_mineru, number, image, is_cancelled=is_cancelled)
+                    yield (future,)
+                    _raise_if_cancelled(is_cancelled)
+                    content = future.result().content_list
+                    meta = {**location.meta, "mineru_seconds": round(perf_counter() - started, 3)}
+                    with Image.open(BytesIO(image)) as source:
+                        decoded = source.convert("RGB")
+                else:
+                    content, meta = location
+                crop, boxes, labels = _crop_detected_tables(decoded, content)
+                return _PreparedOverallPage(number, image, None, content, meta, crop, boxes, labels)
+            except Agent2Cancelled:
+                raise
+            except Exception as exc:
+                logger.warning("Agent2 table preparation failed on page %d", number, exc_info=True)
+                return _failed_page_extraction(number, exc, action="table preparation")
+            finally:
+                if decoded is not None:
+                    decoded.close()
+        def schedule(number):
+            if not stopped.is_set():
+                try:
+                    future = submit_page(local_pool, prepare, number)
+                    future.add_done_callback(ready.put)
+                except RuntimeError:
+                    if not stopped.is_set():
+                        raise
+        try:
+            renders = getattr(page_images, "futures", {})
+            for number in numbers:
+                if number in renders:
+                    renders[number].add_done_callback(lambda _future, number=number: schedule(number))
+                else:
+                    schedule(number)
+            count = 0
+            while count < len(numbers):
+                _raise_if_cancelled(is_cancelled)
+                try:
+                    future = ready.get(timeout=poll_interval)
+                except Empty:
+                    # Flush an early partial batch while other locators wait.
+                    yield None
+                    continue
+                count += 1
+                if on_progress is not None:
+                    on_progress(count, len(numbers) * 2)
+                yield future.result()
+        finally:
+            stopped.set()
+            mineru_pool.shutdown(wait=True, cancel_futures=True)
+            local_pool.shutdown(wait=True, cancel_futures=True)
 
     def _extract_prepared_pages(
+        self, prepared, *, on_progress=None, is_cancelled=None, on_partial=None,
+    ):
+        """Overlap preparation, independent batches, recovery and extraction."""
+
+        _agent2_runtime_config = Agent2RuntimeConfig.from_env()
+        from ...ai.llm.providers.openrouter_runtime import openrouter_concurrency
+        # A sequence is already prepared. Streaming uses small early batches so
+        # the first request does not wait for up to twenty independent pages.
+        batch_size = max(2, self.config.batch_claude_max_pages) if isinstance(prepared, Sequence) else min(
+            max(2, self.config.batch_claude_max_pages), _agent2_runtime_config.agent2_stream_batch_pages)
+        if not self.config.batch_claude_enabled:
+            batch_size = 1
+        workers = openrouter_concurrency() if self.config.vision_provider == "openrouter" else _agent2_runtime_config.agent2_io_workers
+        results, futures = [], []
+        partial_results = {}
+        partial_lock = Lock()
+
+        def publish(items):
+            for item in items:
+                if on_progress:
+                    on_progress(1, -1)
+            if on_partial:
+                with partial_lock:
+                    partial_results.update((item.page_number, item) for item in items)
+                    on_partial(tuple(partial_results[n] for n in sorted(partial_results)))
+
+        def extract(batch):
+            try:
+                return self._extract_prepared_batch(batch, is_cancelled=is_cancelled)
+            except Agent2Cancelled:
+                raise
+            except Exception as exc:
+                logger.warning("Agent2 extraction batch failed", exc_info=True)
+                return [_failed_page_extraction(item, exc) for item in batch]
+
+        def batches():
+            batch = []
+            for item in prepared:
+                if isinstance(item, OverallSiteExtraction):
+                    results.append(item)
+                    publish((item,))
+                    continue
+                if item is not None:
+                    batch.append(item)
+                if batch and (item is None or len(batch) >= batch_size):
+                    yield sorted(batch, key=lambda item: item.page_number)
+                    batch = []
+            if batch:
+                yield sorted(batch, key=lambda item: item.page_number)
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="agent2-extract") as pool:
+            for batch in batches():
+                _raise_if_cancelled(is_cancelled)
+                future = pool.submit(extract, batch)
+                futures.append(future)
+                def finished(done):
+                    if not done.cancelled() and done.exception() is None:
+                        publish(done.result())
+                future.add_done_callback(finished)
+            for future in as_completed(futures):
+                _raise_if_cancelled(is_cancelled)
+                results.extend(future.result())
+        return sorted(results, key=lambda item: item.page_number)
+
+    def _extract_prepared_batch(
         self,
         prepared: Sequence[_PreparedOverallPage],
         *,
         on_progress: Callable[[int, int], None] | None = None,
         is_cancelled: Agent2CancellationCheck | None = None,
     ) -> list[OverallSiteExtraction]:
+        return self._extract_prepared_batch_impl(prepared,
+            on_progress=on_progress, is_cancelled=is_cancelled)
+
+    def _extract_prepared_batch_impl(self, prepared, *, on_progress=None, is_cancelled=None):
         """Extract prepared page crops after all table locations exist."""
 
         if not prepared:
@@ -1077,12 +1315,16 @@ class Agent2OverallSiteRecognizer:
         results: list[OverallSiteExtraction] = []
         if not self.config.batch_claude_enabled:
             for index, item in enumerate(prepared):
-                results.append(
-                    self._finish_prepared_page(
+                try:
+                    result = self._finish_prepared_page(
                         item,
                         is_cancelled=is_cancelled,
                     )
-                )
+                except Agent2Cancelled:
+                    raise
+                except (Agent2OverallSiteError, LlmServiceError) as exc:
+                    result = _failed_page_extraction(item, exc)
+                results.append(result)
                 if on_progress is not None:
                     on_progress(len(page_numbers) + index + 1, total)
             return results
@@ -1097,7 +1339,8 @@ class Agent2OverallSiteRecognizer:
             effective_pages = {item.page_number: item for item in batch}
             recovery_pages: list[_PreparedOverallPage] = []
             for item in batch:
-                if _normalize_inv_list(payloads[item.page_number].get("inv_list")):
+                payload = payloads[item.page_number]
+                if isinstance(payload, Agent2OverallSiteError) or _normalize_inv_list(payload["inv_list"]):
                     continue
                 recovery = self._prepare_batch_inv_recovery(
                     item,
@@ -1113,9 +1356,10 @@ class Agent2OverallSiteRecognizer:
                 for recovery in recovery_pages:
                     page_number = recovery.page_number
                     recovered = recovered_payloads[page_number]
-                    recovered_invs = _normalize_inv_list(
-                        recovered.get("inv_list")
-                    )
+                    if isinstance(recovered, Agent2OverallSiteError):
+                        effective_pages[page_number].locate_meta["inv_recovery"] = "extract_error"
+                        continue
+                    recovered_invs = _normalize_inv_list(recovered["inv_list"])
                     if recovered_invs:
                         original = payloads[page_number]
                         payloads[page_number] = {
@@ -1144,10 +1388,13 @@ class Agent2OverallSiteRecognizer:
             for original_item in batch:
                 item = effective_pages[original_item.page_number]
                 payload = payloads[item.page_number]
-                issue = _tracker_column_completeness_issue(payload)
-                if issue is not None:
-                    payload = _append_extraction_warning(payload, issue)
-                extraction = _parse_extraction(item.page_number, "", payload)
+                if isinstance(payload, Agent2OverallSiteError):
+                    extraction = _failed_page_extraction(item, payload)
+                else:
+                    issue = _tracker_column_completeness_issue(payload)
+                    if issue is not None:
+                        payload = _append_extraction_warning(payload, issue)
+                    extraction = _parse_extraction(item.page_number, "", payload)
                 results.append(
                     replace(
                         extraction,
@@ -1172,17 +1419,28 @@ class Agent2OverallSiteRecognizer:
         prepared: Sequence[_PreparedOverallPage],
         *,
         is_cancelled: Agent2CancellationCheck | None = None,
-    ) -> dict[int, dict[str, Any]]:
+    ) -> dict[int, dict[str, Any] | Agent2OverallSiteError]:
+        payloads: dict[int, dict[str, Any] | Agent2OverallSiteError] = {}
         try:
-            return self._extract_batch(
+            payloads.update(self._extract_batch(
                 prepared,
                 is_cancelled=is_cancelled,
-            )
+            ))
         except Agent2Cancelled:
             raise
         except Exception as exc:
-            if len(prepared) == 1:
-                item = prepared[0]
+            logger.warning("agent2.batch extraction failed: %s", exc)
+
+        remaining = [item for item in prepared if item.page_number not in payloads]
+        if not remaining:
+            return payloads
+        logger.info(
+            "agent2.batch retrying pages %s using existing crops",
+            [item.page_number for item in remaining],
+        )
+
+        def recover_one(item):
+            try:
                 payload = self._extract(
                     item.table_image,
                     is_cancelled=is_cancelled,
@@ -1192,25 +1450,22 @@ class Agent2OverallSiteRecognizer:
                     payload,
                     is_cancelled=is_cancelled,
                 )
-                return {item.page_number: payload}
-            logger.warning(
-                "agent2.batch failed for %d prepared pages; "
-                "retrying vision extraction per prepared crop without re-locating: %s",
-                len(prepared),
-                exc,
-            )
-            payloads: dict[int, dict[str, Any]] = {}
-            for item in prepared:
-                payload = self._extract(
-                    item.table_image,
-                    is_cancelled=is_cancelled,
-                )
-                payloads[item.page_number] = self._retry_incomplete_tracker_columns(
-                    item.table_image,
-                    payload,
-                    is_cancelled=is_cancelled,
-                )
-            return payloads
+            except Agent2Cancelled:
+                raise
+            except (Agent2OverallSiteError, LlmServiceError) as exc:
+                payload = Agent2OverallSiteError(str(exc))
+            return item.page_number, payload
+
+        if len(remaining) == 1:
+            page_number, payload = recover_one(remaining[0])
+            payloads[page_number] = payload
+        else:
+            with ThreadPoolExecutor(max_workers=min(len(remaining), 32), thread_name_prefix="agent2-fallback") as pool:
+                futures = [pool.submit(copy_context().run, recover_one, item) for item in remaining]
+                for future in as_completed(futures):
+                    page_number, payload = future.result()
+                    payloads[page_number] = payload
+        return payloads
 
     def _finish_prepared_page(
         self,
@@ -1224,22 +1479,27 @@ class Agent2OverallSiteRecognizer:
             payload,
             is_cancelled=is_cancelled,
         )
-        (
-            payload,
-            locate_meta,
-            table_bboxes,
-            table_bbox_labels,
-        ) = self._recover_missing_inv_tables(
-            item.page_number,
-            item.png_bytes,
-            item.decoded,
-            item.table_content,
-            item.locate_meta,
-            item.table_bboxes,
-            item.table_bbox_labels,
-            payload,
-            is_cancelled=is_cancelled,
-        )
+        with Image.open(BytesIO(item.png_bytes)) as source:
+            decoded = source.convert("RGB")
+        try:
+            (
+                payload,
+                locate_meta,
+                table_bboxes,
+                table_bbox_labels,
+            ) = self._recover_missing_inv_tables(
+                item.page_number,
+                item.png_bytes,
+                decoded,
+                item.table_content,
+                item.locate_meta,
+                item.table_bboxes,
+                item.table_bbox_labels,
+                payload,
+                is_cancelled=is_cancelled,
+            )
+        finally:
+            decoded.close()
         extraction = _parse_extraction(item.page_number, "", payload)
         return replace(
             extraction,
@@ -1261,6 +1521,17 @@ class Agent2OverallSiteRecognizer:
     ) -> _PreparedOverallPage | None:
         """Prepare MinerU recovery crops without issuing a vision request."""
 
+        if item.decoded is not None:
+            return self._prepare_batch_inv_recovery_decoded(item, is_cancelled=is_cancelled)
+        with Image.open(BytesIO(item.png_bytes)) as source:
+            decoded = source.convert("RGB")
+        try:
+            result = self._prepare_batch_inv_recovery_decoded(replace(item, decoded=decoded), is_cancelled=is_cancelled)
+            return replace(result, decoded=None) if result is not None else None
+        finally:
+            decoded.close()
+
+    def _prepare_batch_inv_recovery_decoded(self, item, *, is_cancelled=None):
         if item.locate_meta.get("table_bbox_source") != "yolo":
             return None
         mineru_started = perf_counter()
@@ -1300,7 +1571,7 @@ class Agent2OverallSiteRecognizer:
             item.table_content,
             item.decoded.width,
             item.decoded.height,
-        )[:_MAX_INV_RECOVERY_TABLES]
+        )[:Agent2RuntimeConfig.from_env().agent2_max_inv_recovery_tables]
         mineru_seconds = round(perf_counter() - mineru_started, 3)
         if not extra:
             item.locate_meta.update(
@@ -1341,94 +1612,108 @@ class Agent2OverallSiteRecognizer:
         *,
         is_cancelled: Agent2CancellationCheck | None = None,
     ) -> dict[int, dict[str, Any]]:
-        _raise_if_cancelled(is_cancelled)
-        if not prepared:
-            return {}
-        page_mapping = "\n".join(
-            f"- Image {index}: page {item.page_number}"
-            for index, item in enumerate(prepared, start=1)
-        )
-        prompt = USER_PROMPT_TEMPLATE + BATCH_USER_PROMPT_SUFFIX.format(
-            page_mapping=page_mapping
-        )
-        per_image_budget = max(
-            256 * 1024,
-            self.config.bedrock_max_transport_bytes // len(prepared),
-        )
-        images: list[tuple[bytes, str]] = []
-        for item in prepared:
-            try:
-                images.append(
-                    compress_image_for_bedrock(
-                        item.table_image,
-                        max_transport_bytes=per_image_budget,
-                    )
-                )
-            except Exception as exc:
-                raise Agent2OverallSiteError(
-                    f"Agent2 batch image preparation failed: {exc}"
-                ) from exc
-        envelope: dict[str, Any] | None = None
-        parse_error: Exception | None = None
-        vision = self._vision_llm()
-        provider_label = self.config.vision_provider_label
-        for attempt in range(1, _JSON_EXTRACTION_ATTEMPTS + 1):
-            attempt_prompt = prompt
-            if attempt > 1:
-                attempt_prompt = f"{prompt}\n\n{_JSON_RETRY_INSTRUCTION}"
-            try:
-                result = _run_cancellable(
-                    lambda: vision.complete_with_images(
-                        attempt_prompt,
-                        images,
-                        system_prompt=SYSTEM_PROMPT,
-                        max_completion_tokens=self.config.bedrock_max_tokens,
-                    ),
-                    is_cancelled,
-                )
-            except LlmServiceError as exc:
-                raise Agent2OverallSiteError(
-                    f"{provider_label} batch table extraction failed: {exc}"
-                ) from exc
+        with recognition_deadline(self._timeouts.agent2_table_extraction):
+            _agent2_runtime_config = Agent2RuntimeConfig.from_env()
             _raise_if_cancelled(is_cancelled)
-            try:
-                envelope = _parse_json_object(result.content)
-                break
-            except (TypeError, json.JSONDecodeError) as exc:
-                parse_error = exc
-                _log_invalid_json_response("batch", attempt, result, exc)
-        if envelope is None:
-            raise Agent2OverallSiteError(
-                f"{provider_label} batch extraction output was not valid JSON "
-                f"after {_JSON_EXTRACTION_ATTEMPTS} attempts."
-            ) from parse_error
-        pages = envelope.get("pages")
-        if not isinstance(pages, list):
-            raise Agent2OverallSiteError(
-                f"{provider_label} batch extraction must contain a pages array."
+            if not prepared:
+                return {}
+            page_mapping = "\n".join(
+                f"- Image {index}: page {item.page_number}"
+                for index, item in enumerate(prepared, start=1)
             )
-        payloads: dict[int, dict[str, Any]] = {}
-        for payload in pages:
-            if not isinstance(payload, dict):
-                continue
-            try:
-                page_number = int(payload.get("page_number"))
-            except (TypeError, ValueError):
-                continue
-            if page_number in payloads:
+            prompt = USER_PROMPT_TEMPLATE + BATCH_USER_PROMPT_SUFFIX.format(
+                page_mapping=page_mapping
+            )
+            per_image_budget = max(
+                256 * 1024,
+                self.config.bedrock_max_transport_bytes // len(prepared),
+            )
+            images: list[tuple[bytes, str]] = []
+            for item in prepared:
+                try:
+                    images.append(
+                        compress_image_for_bedrock(
+                            item.table_image,
+                            max_transport_bytes=per_image_budget,
+                        )
+                    )
+                except Exception as exc:
+                    raise Agent2OverallSiteError(
+                        f"Agent2 batch image preparation failed: {exc}"
+                    ) from exc
+            envelope: dict[str, Any] | None = None
+            parse_error: Exception | None = None
+            vision = self._vision_llm()
+            provider_label = self.config.vision_provider_label
+            for attempt in range(1, _agent2_runtime_config.agent2_json_extraction_attempts + 1):
+                attempt_prompt = prompt
+                if attempt > 1:
+                    attempt_prompt = f"{prompt}\n\n{_JSON_RETRY_INSTRUCTION}"
+                try:
+                    result = _run_cancellable(
+                        lambda: vision.complete_with_images(
+                            attempt_prompt,
+                            images,
+                            system_prompt=SYSTEM_PROMPT,
+                            max_completion_tokens=self.config.bedrock_max_tokens,
+                        ),
+                        is_cancelled,
+                    )
+                except LlmServiceError as exc:
+                    raise Agent2OverallSiteError(
+                        f"{provider_label} batch table extraction failed: {exc}"
+                    ) from exc
+                _raise_if_cancelled(is_cancelled)
+                try:
+                    envelope = _parse_json_object(result.content)
+                    break
+                except (TypeError, json.JSONDecodeError) as exc:
+                    parse_error = exc
+                    _log_invalid_json_response("batch", attempt, result, exc)
+            if envelope is None:
                 raise Agent2OverallSiteError(
-                    f"{provider_label} returned duplicate page {page_number}."
+                    f"{provider_label} batch extraction output was not valid JSON "
+                    f"after {_agent2_runtime_config.agent2_json_extraction_attempts} attempts."
+                ) from parse_error
+            pages = envelope.get("pages")
+            if not isinstance(pages, list):
+                raise Agent2OverallSiteError(
+                    f"{provider_label} batch extraction must contain a pages array."
                 )
-            payloads[page_number] = payload
-        expected = {item.page_number for item in prepared}
-        if set(payloads) != expected:
-            raise Agent2OverallSiteError(
-                f"{provider_label} batch extraction returned unexpected pages: "
-                f"expected {sorted(expected)}, received {sorted(payloads)}."
-            )
-        return payloads
+            expected = {item.page_number for item in prepared}
+            seen: set[int] = set()
+            payloads: dict[int, dict[str, Any]] = {}
+            for payload in pages:
+                if not isinstance(payload, dict):
+                    continue
+                raw_page_number = payload.get("page_number")
+                if isinstance(raw_page_number, bool) or (
+                    isinstance(raw_page_number, float) and not raw_page_number.is_integer()
+                ):
+                    continue
+                try:
+                    page_number = int(raw_page_number)
+                except (TypeError, ValueError):
+                    continue
+                if page_number not in expected:
+                    continue
+                if page_number in seen:
+                    payloads.pop(page_number, None)
+                    continue
+                seen.add(page_number)
+                try:
+                    _validate_extraction_payload(payload)
+                except Agent2OverallSiteError as exc:
+                    logger.info("agent2.batch rejected page %d: %s", page_number, exc)
+                    continue
+                payloads[page_number] = payload
+            return payloads
 
-    def _run_mineru(
+    def _run_mineru(self, page_number, png_bytes, *, is_cancelled=None):
+        with recognition_deadline(self._timeouts.agent2_table_location):
+            return self._parse_mineru(page_number, png_bytes, is_cancelled=is_cancelled)
+
+    def _parse_mineru(
         self,
         page_number: int,
         png_bytes: bytes,
@@ -1440,6 +1725,7 @@ class Agent2OverallSiteRecognizer:
         last_error: Exception | None = None
         for attempt in range(1, attempts + 1):
             _raise_if_cancelled(is_cancelled)
+            request_timeout()
             if attempt == 2:
                 retry_bytes = _downscale_png(
                     png_bytes,
@@ -1475,12 +1761,13 @@ class Agent2OverallSiteRecognizer:
                 last_error = exc
             if attempt < attempts:
                 _sleep_with_cancellation(
-                    min(float(attempt), 2.0),
+                    min(float(attempt), 2.0, request_timeout()),
                     is_cancelled,
                 )
         raise Agent2OverallSiteError(
             f"MinerU table location failed after {attempts} attempt(s): {last_error}"
         ) from last_error
+
 
     def _extract(
         self,
@@ -1489,51 +1776,57 @@ class Agent2OverallSiteRecognizer:
         correction: str | None = None,
         is_cancelled: Agent2CancellationCheck | None = None,
     ) -> dict[str, Any]:
-        _raise_if_cancelled(is_cancelled)
-        prompt = USER_PROMPT_TEMPLATE
-        if correction:
-            prompt = f"{prompt}\n\n{correction}"
-        try:
-            image_bytes, mime_type = compress_image_for_bedrock(
-                table_image,
-                max_transport_bytes=self.config.bedrock_max_transport_bytes,
-            )
-        except Exception as exc:
-            raise Agent2OverallSiteError(
-                f"Agent2 table image preparation failed: {exc}"
-            ) from exc
-        parse_error: Exception | None = None
-        vision = self._vision_llm()
-        provider_label = self.config.vision_provider_label
-        for attempt in range(1, _JSON_EXTRACTION_ATTEMPTS + 1):
-            attempt_prompt = prompt
-            if attempt > 1:
-                attempt_prompt = f"{prompt}\n\n{_JSON_RETRY_INSTRUCTION}"
-            try:
-                result = _run_cancellable(
-                    lambda: vision.complete_with_image(
-                        attempt_prompt,
-                        image_bytes,
-                        mime_type=mime_type,
-                        system_prompt=SYSTEM_PROMPT,
-                        max_completion_tokens=self.config.bedrock_max_tokens,
-                    ),
-                    is_cancelled,
-                )
-            except LlmServiceError as exc:
-                raise Agent2OverallSiteError(
-                    f"{provider_label} table extraction failed: {exc}"
-                ) from exc
+        with recognition_deadline(self._timeouts.agent2_table_extraction):
+            _agent2_runtime_config = Agent2RuntimeConfig.from_env()
             _raise_if_cancelled(is_cancelled)
+            prompt = USER_PROMPT_TEMPLATE
+            if correction:
+                prompt = f"{prompt}\n\n{correction}"
             try:
-                return _parse_json_object(result.content)
-            except (TypeError, json.JSONDecodeError) as exc:
-                parse_error = exc
-                _log_invalid_json_response("single", attempt, result, exc)
-        raise Agent2OverallSiteError(
-            f"{provider_label} extraction output was not valid JSON after "
-            f"{_JSON_EXTRACTION_ATTEMPTS} attempts."
-        ) from parse_error
+                image_bytes, mime_type = compress_image_for_bedrock(
+                    table_image,
+                    max_transport_bytes=self.config.bedrock_max_transport_bytes,
+                )
+            except Exception as exc:
+                raise Agent2OverallSiteError(
+                    f"Agent2 table image preparation failed: {exc}"
+                ) from exc
+            parse_error: Exception | None = None
+            vision = self._vision_llm()
+            provider_label = self.config.vision_provider_label
+            for attempt in range(1, _agent2_runtime_config.agent2_json_extraction_attempts + 1):
+                attempt_prompt = prompt
+                if attempt > 1:
+                    attempt_prompt = f"{prompt}\n\n{_JSON_RETRY_INSTRUCTION}"
+                try:
+                    result = _run_cancellable(
+                        lambda: vision.complete_with_image(
+                            attempt_prompt,
+                            image_bytes,
+                            mime_type=mime_type,
+                            system_prompt=SYSTEM_PROMPT,
+                            max_completion_tokens=self.config.bedrock_max_tokens,
+                            validate_content=_validate_single_model_content,
+                        ),
+                        is_cancelled,
+                    )
+                except LlmServiceError as exc:
+                    raise Agent2OverallSiteError(
+                        f"{provider_label} table extraction failed: {exc}"
+                    ) from exc
+                _raise_if_cancelled(is_cancelled)
+                try:
+                    payload = _parse_json_object(result.content)
+                except (TypeError, json.JSONDecodeError) as exc:
+                    parse_error = exc
+                    _log_invalid_json_response("single", attempt, result, exc)
+                    continue
+                _validate_extraction_payload(payload)
+                return payload
+            raise Agent2OverallSiteError(
+                f"{provider_label} extraction output was not valid JSON after "
+                f"{_agent2_runtime_config.agent2_json_extraction_attempts} attempts."
+            ) from parse_error
 
 
 def _sleep_with_cancellation(
@@ -1568,7 +1861,7 @@ def _log_invalid_json_response(
         "stopReason=%r usage=%s response=%s parse_error=%s",
         scope,
         attempt,
-        _JSON_EXTRACTION_ATTEMPTS,
+        Agent2RuntimeConfig.from_env().agent2_json_extraction_attempts,
         str(getattr(result, "finish_reason", "") or ""),
         safe_usage,
         _redacted_response_summary(getattr(result, "content", "")),
@@ -1636,7 +1929,7 @@ def _select_overall_yolo_tables(
     detections: Sequence[DetectionResult],
     *,
     min_confidence: float,
-    weak_inv_confidence: float = 0.15,
+    weak_inv_confidence: float | None = None,
     image_width: int = 0,
     image_height: int = 0,
 ) -> tuple[list[DetectionResult], float | None, list[str]]:
@@ -1647,6 +1940,7 @@ def _select_overall_yolo_tables(
     INV is retained only when a strong tracker supplies supporting context.
     """
 
+    weak_inv_confidence = Agent2RuntimeConfig.from_env().agent2_yolo_overall_schedule_weak_inv_confidence if weak_inv_confidence is None else weak_inv_confidence
     known = [
         item
         for item in detections
@@ -1856,10 +2150,11 @@ def _non_overlapping_table_items(
     width: int,
     height: int,
     *,
-    iou_threshold: float = _INV_RECOVERY_IOU,
+    iou_threshold: float | None = None,
 ) -> list[dict[str, Any]]:
     """Return MinerU tables not already covered by reliable YOLO boxes."""
 
+    iou_threshold = GeometryConfig.from_env().agent2_inv_recovery_iou if iou_threshold is None else iou_threshold
     covered: list[tuple[int, int, int, int]] = []
     for item in existing:
         if not isinstance(item, Mapping) or item.get("speculative"):
@@ -2054,14 +2349,15 @@ def _downscale_decoded(
 
 
 def _yolo_detect_max_side(detector: object) -> int:
+    _agent2_runtime_config = Agent2RuntimeConfig.from_env()
     input_size = getattr(detector, "_input_size", None)
     if (
         isinstance(input_size, tuple)
         and len(input_size) == 2
         and all(isinstance(value, int) and value > 0 for value in input_size)
     ):
-        return max(_YOLO_DETECT_MAX_SIDE, max(input_size) * 2)
-    return _YOLO_DETECT_MAX_SIDE
+        return max(_agent2_runtime_config.agent2_yolo_max_side, max(input_size) * 2)
+    return _agent2_runtime_config.agent2_yolo_max_side
 
 
 def _scale_detections(
@@ -2184,18 +2480,61 @@ def _merge_warnings(*payloads: dict[str, Any]) -> list[str]:
     return merged
 
 
+def _validate_extraction_payload(payload: dict[str, Any]) -> None:
+    """Check the structure needed by the existing parser, allowing empty tables."""
+    if payload.get("extraction_scope") != EXTRACTION_SCOPE:
+        raise Agent2OverallSiteError("Model returned an invalid extraction_scope.")
+    trackers = payload.get("tracker_ocr_fields")
+    if not isinstance(trackers, list):
+        raise Agent2OverallSiteError("tracker_ocr_fields must be a JSON array.")
+    if any(not isinstance(item, dict) for item in trackers):
+        raise Agent2OverallSiteError("Each tracker_ocr_fields item must be an object.")
+    if not isinstance(payload.get("inv_list"), list):
+        raise Agent2OverallSiteError("inv_list must be a JSON array.")
+
+
+def _validate_single_model_content(content: str) -> None:
+    try:
+        payload = _parse_json_object(content)
+    except (TypeError, json.JSONDecodeError):
+        # Agent2's JSON retry adds a corrective prompt for malformed JSON.
+        return
+    try:
+        _validate_extraction_payload(payload)
+    except Agent2OverallSiteError as exc:
+        # OpenRouter retries validation failures on the fallback model.
+        raise ValueError(str(exc)) from exc
+
+
+def _failed_page_extraction(
+    item: _PreparedOverallPage | int,
+    error: Exception,
+    *,
+    action: str = "table extraction",
+) -> OverallSiteExtraction:
+    page_number = item if isinstance(item, int) else item.page_number
+    meta = {} if isinstance(item, int) else {
+        **item.locate_meta,
+        "table_bboxes": item.table_bboxes,
+        "table_bbox_labels": item.table_bbox_labels,
+        "table_count": len(item.table_bboxes),
+    }
+    detail = str(error).split("\n", 1)[0] or type(error).__name__
+    return OverallSiteExtraction(
+        page_number=page_number,
+        warnings=(f"Page {page_number}: {action} failed. {detail}",),
+        raw={**meta, "extraction_status": "failed"},
+    )
+
+
 def _parse_extraction(
     page_number: int,
     markdown: str,
     payload: dict[str, Any],
 ) -> OverallSiteExtraction:
-    if payload.get("extraction_scope") != EXTRACTION_SCOPE:
-        raise Agent2OverallSiteError("Claude returned an invalid extraction_scope.")
-    raw_trackers = payload.get("tracker_ocr_fields")
-    if not isinstance(raw_trackers, list):
-        raise Agent2OverallSiteError("tracker_ocr_fields must be a JSON array.")
-    trackers = tuple(_parse_tracker(item) for item in raw_trackers)
-    raw_invs = payload.get("inv_list")
+    _validate_extraction_payload(payload)
+    trackers = tuple(_parse_tracker(item) for item in payload["tracker_ocr_fields"])
+    raw_invs = payload["inv_list"]
     inv_list = _normalize_inv_list(raw_invs)
     warnings_raw = payload.get("warnings", [])
     warnings = (
@@ -2242,7 +2581,7 @@ def _agent4_inv_string_counts(
                     }
                 )
                 if count is not None:
-                    total += count
+                    total = sum_counts((total, count))
                     has_total = True
             items.append(
                 {
@@ -2358,11 +2697,24 @@ def _parse_tracker(payload: Any) -> TrackerOcrFields:
         string_count=_parse_field(payload, "string_count"),
         num_str=_parse_field(payload, "num_str"),
         num_str_details=tuple(details),
+        modules_per_string=_parse_field(payload, "modules_per_string"),
+        racking_system=_parse_field(payload, "racking_system"),
+        row_to_row_spacing=_parse_field(payload, "row_to_row_spacing"),
     )
 
 
 def _parse_field(payload: dict[str, Any], key: str) -> TrackerFieldValue:
     item = payload.get(key)
+    if key in TRACKER_PARAMETER_METADATA:
+        label, meaning = TRACKER_PARAMETER_METADATA[key]
+        if isinstance(item, dict):
+            return TrackerFieldValue(
+                label=str(item.get("label") or label),
+                meaning=str(item.get("meaning") or meaning),
+                value=_coerce_field_value(item.get("value"), key=key),
+                source=_optional_string(item.get("source")),
+            )
+        return TrackerFieldValue(label, meaning, _coerce_field_value(item, key=key))
     if not isinstance(item, dict):
         return TrackerFieldValue(
             label={
@@ -2422,13 +2774,8 @@ def _normalize_power(value: Any) -> str:
     return f"{match.group(1)}W" if match else ""
 
 
-def _parse_count(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    text = str(value).strip().replace(",", "")
-    if not re.fullmatch(r"\d+", text):
-        return None
-    return int(text)
+def _parse_count(value: Any) -> Count | None:
+    return parse_count(value)
 
 
 def _split_tracker_types(value: Any) -> tuple[str, ...]:
@@ -2539,6 +2886,13 @@ def _consolidate_duplicate_overall_pages(
                 raw={
                     **representative.raw,
                     "consolidated_page_numbers": page_numbers,
+                    "table_overlays_by_page": {
+                        str(item.page_number): {
+                            "table_bboxes": item.raw.get("table_bboxes", []),
+                            "table_bbox_labels": item.raw.get("table_bbox_labels", []),
+                        }
+                        for item in group
+                    },
                 },
             )
         )
@@ -2623,7 +2977,7 @@ def _fingerprint_similarity(
     return equal / len(left) if left else 0.0
 
 
-def _tracker_extraction_quality(result: OverallSiteExtraction) -> int:
+def _tracker_extraction_quality(result: OverallSiteExtraction) -> tuple[int, int]:
     score = 0
     for tracker in result.tracker_ocr_fields:
         score += sum(
@@ -2639,7 +2993,12 @@ def _tracker_extraction_quality(result: OverallSiteExtraction) -> int:
             bool(detail.count and detail.count.strip())
             for detail in tracker.num_str_details
         )
-    return score
+    parameter_score = sum(
+        bool(getattr(tracker, key).value)
+        for tracker in result.tracker_ocr_fields
+        for key in TRACKER_PARAMETER_METADATA
+    )
+    return score, parameter_score
 
 
 def _inv_identity(value: Any) -> str | None:

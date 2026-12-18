@@ -1,6 +1,8 @@
 """Import Agent4 final JSON payloads into Count projects."""
 
 from __future__ import annotations
+from ....models.drawing_scale import DrawingScale
+from ....models.migrations import migrate_node_data
 
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -26,6 +28,7 @@ def import_agent4_payload_to_project(
     project_type = str(payload.get("project_type") or project.project_type)
     if project_type in {"IBEX", "LYNX"}:
         project.project_type = project_type
+    project.page_scales = _parse_page_scales(payload)
     project.length_identifiers = _merge_length_identifiers(
         project.length_identifiers,
         payload.get("length_identifiers", ()),
@@ -37,6 +40,28 @@ def import_agent4_payload_to_project(
     ]
     _ensure_rackings(project)
     project.rebind_length_identifiers()
+
+
+def _parse_page_scales(payload: Mapping[str, Any]) -> list[DrawingScale]:
+    """Read the internal page list and the design's per-INV scale objects."""
+
+    scales = [
+        DrawingScale.from_dict(item) for item in payload.get("page_scales", ())
+    ]
+    seen = {scale.page_number for scale in scales}
+    for item in _sequence(payload.get("invs", ())):
+        if not isinstance(item, Mapping):
+            continue
+        page = item.get("page")
+        scale = item.get("scale")
+        if page is None or not isinstance(scale, Mapping):
+            continue
+        page_number = int(page)
+        if page_number in seen:
+            continue
+        scales.append(DrawingScale.from_dict({**dict(scale), "page": page_number}))
+        seen.add(page_number)
+    return scales
 
 
 def _merge_length_identifiers(
@@ -65,7 +90,7 @@ def _merge_length_identifiers(
 
 
 def _parse_inv(data: Mapping[str, Any], identifiers: list[LengthIdentifier]) -> Inv:
-    return Inv(
+    inv = Inv(
         name=str(data.get("name", "")),
         nodes=[
             _parse_node(item, identifiers)
@@ -73,12 +98,24 @@ def _parse_inv(data: Mapping[str, Any], identifiers: list[LengthIdentifier]) -> 
             if isinstance(item, Mapping)
         ],
     )
+    for node in inv.nodes:
+        node.drawing_page = int(data["page"]) if data.get("page") is not None else None
+    return inv
 
 
 def _parse_node(data: Mapping[str, Any], identifiers: list[LengthIdentifier]) -> Node:
+    data = migrate_node_data(data)
+    def cab_length(name: str) -> Length | None:
+        value = data.get(name)
+        return Length(str(value), identifiers) if value else None
     return Node(
         name=str(data.get("name", "")),
-        box_position=float(data.get("box_position", 0.0) or 0.0),
+        special_row=float(data.get("special_row", 0.0) or 0.0),
+        associated_box=str(data.get("associated_box", "")),
+        total_cab_length=cab_length("total_cab_length"),
+        total_horizontal_cab_length=cab_length("total_horizontal_cab_length"),
+        total_vertical_cab_length=cab_length("total_vertical_cab_length"),
+        rows_crossed=float(data["rows_crossed"]) if data.get("rows_crossed") is not None else None,
         rows=[
             _parse_row(item, identifiers)
             for item in _sequence(data.get("rows", ()))

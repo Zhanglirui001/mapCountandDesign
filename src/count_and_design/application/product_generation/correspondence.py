@@ -5,7 +5,7 @@
 - Gap Extender：仅显示 rackings名称 / 产品preset名称 / 产品编号 / preset remarks，
   按显示属性去重合并，显示总数量
 - LYNX：不显示 Row/RTR/offset/whip/rackings/extender/跨过的产品，
-  但显示 Box position / Cluster Length / Buffer length / first slot length /
+  但显示 Box position / Total CAB Length / Buffer length / first slot length /
   外部主线总长 / Cluster线号 / row_per_overmold / Overmold个数 / 支线个数
 """
 
@@ -170,7 +170,7 @@ def export_correspondence_table(
         "Node名称",
         "Box position",
         "racking_pitch",
-        "Cluster Length (ft)",
+        "Total CAB Length (ft)",
         "Buffer length (ft)",
         "first slot length (ft)",
         "外部主线总长 (ft)",
@@ -192,9 +192,9 @@ def export_correspondence_table(
         ws3.append([
             product.inv_name,
             product.node_name,
-            product.box_position,
+            product.special_row,
             product.racking_pitch_str,
-            product.cluster_length_ft if product.cluster_length_ft else "",
+            product.total_cab_length_ft if product.total_cab_length_ft else "",
             product.buffer_length_ft if product.buffer_length_ft else "",
             product.first_slot_length_ft if product.first_slot_length_ft else "",
             product.external_main_line_total_ft if product.external_main_line_total_ft else "",

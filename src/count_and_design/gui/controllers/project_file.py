@@ -46,13 +46,13 @@ class ProjectFileController:
                 reply = QMessageBox.question(
                     self._parent,
                     tr(
-                        "box_position.load_negative_title",
-                        "Negative Box Position Values",
+                        "special_row.load_negative_title",
+                        "Negative Special Row Values",
                     ),
                     tr(
-                        "box_position.load_negative_message",
+                        "special_row.load_negative_message",
                         "This project contains {count} Node(s) with a negative "
-                        "Box Position. Box Position cannot be negative. If you "
+                        "Special Row. Special Row cannot be negative. If you "
                         "continue, those values will be set to 0. Continue?",
                     ).format(count=exc.count),
                     QMessageBox.StandardButton.Yes
@@ -63,7 +63,7 @@ class ProjectFileController:
                     return
                 integrity_status = self._view_model.open_project(
                     file_path,
-                    normalize_negative_box_positions=True,
+                    normalize_negative_special_rows=True,
                 )
             if integrity_status is IntegrityStatus.LEGACY_UNSIGNED:
                 QMessageBox.warning(
@@ -90,6 +90,9 @@ class ProjectFileController:
             )
 
     def save_project(self) -> None:
+        if getattr(self._view_model, "history_is_active", lambda: False)() is True:
+            self._view_model.request_history_save()
+            return
         if self._view_model.current_file is None:
             self.save_project_as()
             return
@@ -124,6 +127,8 @@ class ProjectFileController:
 
     def save_before_update(self) -> None:
         """Best-effort save or recovery snapshot before app replacement."""
+        if getattr(self._view_model, "history_is_active", lambda: False)() is True:
+            self._view_model.save_history()
         if self._view_model.current_file is not None:
             try:
                 self._view_model.save_project()

@@ -44,6 +44,12 @@ Architecture for EXE self-replacement on Windows
 
 from __future__ import annotations
 
+from count_and_design.application.config import (
+    ExecutionConfig,
+    UpdaterConfig,
+)
+
+
 import json
 import logging
 import re
@@ -54,9 +60,7 @@ from pathlib import Path
 from typing import Callable, NamedTuple
 
 import requests
-from PySide6.QtCore import QSettings
 
-from .env import env_bool, env_str, load_env_file
 
 logger = logging.getLogger(__name__)
 
@@ -95,23 +99,14 @@ def clear_captured_logs() -> None:
 # Build-time configuration — injected by CI
 # ═══════════════════════════════════════════════════════════════════════════════
 
-load_env_file()
-_GITLAB_PROJECT_PATH: str = env_str("UPDATER_GITLAB_PROJECT_PATH", "")
-_GITLAB_API_BASE: str = env_str("UPDATER_GITLAB_API_BASE", "")
-_GITLAB_VERIFY_SSL: bool = env_bool("UPDATER_GITLAB_VERIFY_SSL", True)
 
 # ═══════════════════════════════════════════════════════════════════════════════
 
 _USER_AGENT = "CountAndDesign-Updater/1.0"
 
-_SETTINGS_GROUP = "updater"
-_SETTINGS_AUTO_CHECK = "auto_check_enabled"
-_SETTINGS_SKIPPED_VERSION = "skipped_version"
-_SETTINGS_CHANNEL = "update_channel"
 
 _CHANNEL_STABLE = "stable"
 _CHANNEL_PREVIEW = "preview"
-_DEFAULT_CHANNEL = _CHANNEL_STABLE
 
 # GitLab has no draft/prerelease flag, so release types are identified by an
 # explicit allow-list. Branch-specific and SIT tags must not leak into either
@@ -196,22 +191,22 @@ def _exe_path() -> Path:
 
 
 def _get_token() -> str | None:
-    return env_str("UPDATER_GITLAB_TOKEN", "") or None
+    return UpdaterConfig.from_env().updater_gitlab_token or None
 
 
 def _get_project_path() -> str:
-    path = _GITLAB_PROJECT_PATH
+    path = UpdaterConfig.from_env().updater_gitlab_project_path
     if not path:
         raise RuntimeError("Updater repository not configured.")
     return path
 
 
 def _repo_owner_name() -> tuple[str, str]:
-    """Parse ``_GITLAB_PROJECT_PATH`` into (owner, repo) tuple.
+    """Parse ``UpdaterConfig.from_env().updater_gitlab_project_path`` into (owner, repo) tuple.
 
     Raises ``RuntimeError`` when the project path is not configured.
     """
-    path = _GITLAB_PROJECT_PATH
+    path = UpdaterConfig.from_env().updater_gitlab_project_path
     if not path:
         raise RuntimeError("Updater repository not configured.")
     parts = path.split("/", 1)
@@ -221,7 +216,7 @@ def _repo_owner_name() -> tuple[str, str]:
 
 
 def _get_api_base() -> str:
-    return _GITLAB_API_BASE
+    return UpdaterConfig.from_env().updater_gitlab_api_base
 
 
 def _ssl_verify() -> bool:
@@ -230,10 +225,11 @@ def _ssl_verify() -> bool:
     When disabled (intranet self-signed certs), also suppresses
     ``InsecureRequestWarning`` so the log is not spammed.
     """
-    if not _GITLAB_VERIFY_SSL:
+    _updater_config = UpdaterConfig.from_env()
+    if not _updater_config.updater_gitlab_verify_ssl:
         import urllib3
         urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-    return _GITLAB_VERIFY_SSL
+    return _updater_config.updater_gitlab_verify_ssl
 
 
 def _project_id_from_path(project_path: str) -> str:
@@ -255,12 +251,56 @@ def _auth_headers(token: str | None) -> dict[str, str]:
 # Minimum version filter (internal — never shown in the UI)
 # ═══════════════════════════════════════════════════════════════════════════════
 
-_MIN_DOWNLOADABLE_VERSION = (1, 3, 2)
+_MIN_DOWNLOADABLE_VERSION = (1, 1, 0)
+
+# Legacy stable line (1.4.x–1.8.x) vs new product line (1.1.x). After v1.1.0 the
+# published semver is intentionally lower than 1.8.x; updates must still reach
+# users on the old line.
+_LEGACY_1X_MINOR_MIN = 4
 
 
 def _is_version_ge(version_str: str, min_version: tuple[int, ...]) -> bool:
     """Return True if *version_str* >= *min_version*."""
     return _normalize_version(version_str) >= min_version
+
+
+def _is_legacy_1x_line(version: tuple[int, ...]) -> bool:
+    return len(version) >= 2 and version[0] == 1 and version[1] >= _LEGACY_1X_MINOR_MIN
+
+
+def _is_new_11x_line(version: tuple[int, ...]) -> bool:
+    return len(version) >= 2 and version[0] == 1 and version[1] == 1
+
+
+def _release_line_epoch(version: tuple[int, ...]) -> int:
+    if _is_new_11x_line(version):
+        return 2
+    if _is_legacy_1x_line(version):
+        return 1
+    return 0
+
+
+def _is_newer_version(current: str, latest: str) -> bool:
+    """Return True when *latest* should be offered over *current*."""
+    cur = _normalize_version(current)
+    lat = _normalize_version(latest)
+    if lat > cur:
+        return True
+    if _is_legacy_1x_line(cur) and _is_new_11x_line(lat) and lat >= (1, 1, 0):
+        return True
+    return False
+
+
+def _pick_latest_stable_release(candidates: list[ReleaseInfo]) -> ReleaseInfo | None:
+    """Choose the canonical latest stable release from API candidates."""
+    if not candidates:
+        return None
+
+    def sort_key(ri: ReleaseInfo) -> tuple[int, tuple[int, ...]]:
+        ver = _normalize_version(ri.version)
+        return (_release_line_epoch(ver), ver)
+
+    return max(candidates, key=sort_key)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -323,7 +363,7 @@ def _resolve_sizes(
         if not rel.download_url or rel.asset_size > 0:
             continue
         try:
-            resp = session.head(rel.download_url, timeout=10, verify=verify,
+            resp = session.head(rel.download_url, timeout=ExecutionConfig.from_env().updater_head_timeout, verify=verify,
                                 allow_redirects=True)
             if resp.status_code == 200:
                 length = resp.headers.get("Content-Length")
@@ -371,7 +411,7 @@ def fetch_all_releases(
             f"?per_page={per_page}&page={page}"
         )
         try:
-            resp = requests.get(url, headers=_auth_headers(token), timeout=30, verify=_ssl_verify())
+            resp = requests.get(url, headers=_auth_headers(token), timeout=ExecutionConfig.from_env().updater_api_timeout, verify=_ssl_verify())
         except requests.RequestException as exc:
             logger.warning("GitLab API unreachable (releases list): %s", exc)
             raise
@@ -438,7 +478,7 @@ def fetch_latest_release(project_path: str = "",
     # released_at DESC and pick the first matching one.
     url = f"{api_base}/projects/{encoded_path}/releases?per_page=20&page=1"
     try:
-        resp = requests.get(url, headers=_auth_headers(token), timeout=30, verify=_ssl_verify())
+        resp = requests.get(url, headers=_auth_headers(token), timeout=ExecutionConfig.from_env().updater_api_timeout, verify=_ssl_verify())
     except requests.RequestException as exc:
         logger.warning("GitLab API unreachable: %s", exc)
         raise
@@ -458,12 +498,27 @@ def fetch_latest_release(project_path: str = "",
         logger.warning("Invalid JSON from GitLab API")
         return None
 
+    stable_candidates: list[ReleaseInfo] = []
     for item in releases:
         if _release_channel(item.get("tag_name", "")) != channel:
             continue
+        version_str = item.get("tag_name", "").lstrip("v")
+        if channel == _CHANNEL_STABLE and not _is_version_ge(
+            version_str, _MIN_DOWNLOADABLE_VERSION
+        ):
+            continue
         ri = _parse_release(item)
-        if ri is not None:
+        if ri is None:
+            continue
+        if channel == _CHANNEL_STABLE:
+            stable_candidates.append(ri)
+        else:
             return _resolve_sizes([ri], token)[0]
+
+    if channel == _CHANNEL_STABLE:
+        picked = _pick_latest_stable_release(stable_candidates)
+        if picked is not None:
+            return _resolve_sizes([picked], token)[0]
 
     if channel == _CHANNEL_PREVIEW:
         logger.info("No pre-release found")
@@ -497,9 +552,7 @@ def check_for_update(project_path: str = "",
     if latest is None:
         return UpdateCheckResult(False, current, None)
 
-    current_tuple = _normalize_version(current)
-    latest_tuple = _normalize_version(latest.version)
-    has_update = latest_tuple > current_tuple
+    has_update = _is_newer_version(current, latest.version)
 
     return UpdateCheckResult(has_update, current, latest)
 
@@ -531,7 +584,7 @@ def _download(
     headers["Accept"] = "application/octet-stream"
 
     try:
-        resp = requests.get(url, headers=headers, timeout=120, stream=True, verify=_ssl_verify())
+        resp = requests.get(url, headers=headers, timeout=ExecutionConfig.from_env().updater_download_timeout, stream=True, verify=_ssl_verify())
         if resp.status_code not in (200, 302):
             logger.warning("Download HTTP %s", resp.status_code)
             return False, f"HTTP {resp.status_code}"
@@ -663,54 +716,8 @@ def detect_channel() -> str:
     return _CHANNEL_STABLE
 
 
-def get_update_channel() -> str:
-    """Return the current update channel: ``"stable"`` or ``"preview"``."""
-    settings = QSettings()
-    settings.beginGroup(_SETTINGS_GROUP)
-    val = settings.value(_SETTINGS_CHANNEL, _DEFAULT_CHANNEL)
-    settings.endGroup()
-    if isinstance(val, str) and val in (_CHANNEL_STABLE, _CHANNEL_PREVIEW):
-        return val
-    return _DEFAULT_CHANNEL
-
-
-def set_update_channel(channel: str) -> None:
-    """Set the update channel."""
-    if channel not in (_CHANNEL_STABLE, _CHANNEL_PREVIEW):
-        raise ValueError(f"Invalid channel: {channel}")
-    settings = QSettings()
-    settings.beginGroup(_SETTINGS_GROUP)
-    settings.setValue(_SETTINGS_CHANNEL, channel)
-    settings.endGroup()
-
-
-def is_auto_check_enabled() -> bool:
-    settings = QSettings()
-    settings.beginGroup(_SETTINGS_GROUP)
-    val = settings.value(_SETTINGS_AUTO_CHECK, True)
-    settings.endGroup()
-    if isinstance(val, str):
-        val = val.lower() == "true"
-    return bool(val)
-
-
-def set_auto_check_enabled(enabled: bool) -> None:
-    settings = QSettings()
-    settings.beginGroup(_SETTINGS_GROUP)
-    settings.setValue(_SETTINGS_AUTO_CHECK, enabled)
-    settings.endGroup()
-
-
-def get_skipped_version() -> str:
-    settings = QSettings()
-    settings.beginGroup(_SETTINGS_GROUP)
-    v = settings.value(_SETTINGS_SKIPPED_VERSION, "")
-    settings.endGroup()
-    return v or ""
-
-
-def set_skipped_version(version: str) -> None:
-    settings = QSettings()
-    settings.beginGroup(_SETTINGS_GROUP)
-    settings.setValue(_SETTINGS_SKIPPED_VERSION, version)
-    settings.endGroup()
+# User preferences retain their existing QSettings storage, through the config boundary.
+from .config import (
+    get_update_channel, set_update_channel, is_auto_check_enabled,
+    set_auto_check_enabled, get_skipped_version, set_skipped_version,
+)

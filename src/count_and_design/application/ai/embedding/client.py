@@ -6,8 +6,11 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import TypeVar
+from threading import BoundedSemaphore
 
-from count_and_design.application.config import EmbeddingConfig
+from count_and_design.application.config import EmbeddingConfig, ProviderRuntimeConfig
+from ..llm.deadline import recognition_deadline, request_timeout
+from ..llm.types import LlmServiceError
 
 from .providers import OpenAIEmbeddingProvider
 from .types import (
@@ -39,8 +42,11 @@ class EmbeddingClient:
             resolved_config = config or EmbeddingConfig.from_env()
             provider = OpenAIEmbeddingProvider(resolved_config)
             default_concurrency = resolved_config.max_concurrency
+            self._timeout = resolved_config.timeout
         else:
-            default_concurrency = 8
+            runtime = ProviderRuntimeConfig.from_env()
+            default_concurrency = runtime.embedding_max_concurrency
+            self._timeout = runtime.agent1_embedding_timeout_seconds
         self._provider = provider
         self._fallback = fallback
         self._max_concurrency = (
@@ -48,6 +54,9 @@ class EmbeddingClient:
             if max_concurrency is None
             else max_concurrency
         )
+        if self._max_concurrency <= 0:
+            raise EmbeddingServiceError("Embedding concurrency must be greater than zero.")
+        self._slots = BoundedSemaphore(self._max_concurrency)
 
     @classmethod
     def from_env(
@@ -175,6 +184,18 @@ class EmbeddingClient:
         operation: str,
         call: Callable[[EmbeddingProvider], _ResultT],
     ) -> _ResultT:
+        try:
+            with recognition_deadline(self._timeout):
+                if not self._slots.acquire(timeout=request_timeout()):
+                    raise EmbeddingServiceError("Embedding admission exceeded the step time limit.")
+                try:
+                    return self._call_with_fallback(operation, call)
+                finally:
+                    self._slots.release()
+        except LlmServiceError as exc:
+            raise EmbeddingServiceError(str(exc)) from exc
+
+    def _call_with_fallback(self, operation, call):
         try:
             return call(self._provider)
         except EmbeddingServiceError as primary_error:

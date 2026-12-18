@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from ...llm.deadline import request_timeout
+
 import base64
 from collections.abc import Sequence
 import mimetypes
@@ -36,7 +38,7 @@ class OpenAIEmbeddingProvider:
                 response = requests.get(
                     self._config.models_url,
                     headers=self._headers(),
-                    timeout=self._config.model_probe_timeout,
+                    timeout=request_timeout(self._config.model_probe_timeout),
                 )
             except requests.RequestException as exc:
                 raise EmbeddingServiceError(
@@ -156,7 +158,7 @@ class OpenAIEmbeddingProvider:
                 self._config.endpoint_url,
                 json=payload,
                 headers=self._headers(),
-                timeout=self._config.timeout,
+                timeout=request_timeout(self._config.timeout),
             )
         except requests.RequestException as exc:
             raise EmbeddingServiceError(

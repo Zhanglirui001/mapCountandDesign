@@ -23,7 +23,7 @@ class LoadedProject:
     path: Path
     version_tree: dict[str, Any] | None
     integrity_status: IntegrityStatus
-    negative_box_position_count: int = 0
+    negative_special_row_count: int = 0
 
     def __iter__(self):
         """Keep the historical ``project, path = open_project(...)`` API working."""
@@ -42,13 +42,13 @@ class ProjectPersistenceService:
         data = json.loads(file_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise ValueError("Project file root must be a JSON object")
-        negative_box_position_count = sum(
+        negative_special_row_count = sum(
             1
             for inv in data.get("invs", [])
             if isinstance(inv, dict)
             for node in inv.get("nodes", [])
             if isinstance(node, dict)
-            and _is_negative_number(node.get("box_position", 0.0))
+            and _is_negative_number(node.get("special_row", node.get("box_position", 0.0)))
         )
         return LoadedProject(
             project=Project.from_dict(data),
@@ -58,7 +58,7 @@ class ProjectPersistenceService:
                 if isinstance(data.get("version_tree"), dict) else None
             ),
             integrity_status=verify_file_integrity(data),
-            negative_box_position_count=negative_box_position_count,
+            negative_special_row_count=negative_special_row_count,
         )
 
     def build_payload(
@@ -66,10 +66,17 @@ class ProjectPersistenceService:
         project: Project,
         version_manager: VersionManager | None = None,
     ) -> dict[str, Any]:
+        return attach_file_integrity(self.document_payload(project, version_manager))
+
+    def document_payload(
+        self,
+        project: Project,
+        version_manager: VersionManager | None = None,
+    ) -> dict[str, Any]:
         data = project.to_dict()
         if version_manager is not None:
             data["version_tree"] = version_manager.to_dict()
-        return attach_file_integrity(data)
+        return data
 
     def save_project(
         self,

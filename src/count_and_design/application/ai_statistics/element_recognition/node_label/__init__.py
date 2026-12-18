@@ -22,29 +22,15 @@ from .recognizer import (
     _signature_matches,
     _signatures_equal,
 )
-from .reviewer import (
-    NODE_NAME_REVIEW_SYSTEM_PROMPT,
-    ParsedNodeNameReview,
-    NodeNameReviewCandidate,
-    NodeNameReviewError,
-    NodeNameReviewer,
-    NodeNameReviewResult,
-    build_node_name_review_prompt,
-    parse_node_name_review_response,
-    parse_node_name_review_result,
-)
+from .systemone_reader import NODE_NAME_PROVIDERS, NodeNameDecision, SystemOneNodeNameReader, node_name_provider, normalize_node_name_provider
 
 __all__ = [
     "NodeNameRecognizer",
-    "NodeNameReviewCandidate",
-    "NodeNameReviewError",
-    "NodeNameReviewer",
-    "NodeNameReviewResult",
-    "NODE_NAME_REVIEW_SYSTEM_PROMPT",
-    "ParsedNodeNameReview",
-    "build_node_name_review_prompt",
-    "parse_node_name_review_response",
-    "parse_node_name_review_result",
+    "NODE_NAME_PROVIDERS",
+    "NodeNameDecision",
+    "SystemOneNodeNameReader",
+    "node_name_provider",
+    "normalize_node_name_provider",
     "_clean_node_name_completion",
     "_collect_node_crop_text",
     "_equipment_signature",

@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from .common import (
-    STRATEGY_MINERU_CLAUDE,
-    STRATEGY_YOLO_CLAUDE,
+    STRATEGY_MINERU_GLM,
     STRATEGY_YOLO_GLM,
     BlockDiagramTableError,
     BlockDiagramTableResult,
@@ -25,6 +24,7 @@ from .common import (
     select_region_by_iou,
     select_table_bbox,
 )
+
 from .recognizer import BlockDiagramTableRecognizer
 
 __all__ = [
@@ -33,8 +33,7 @@ __all__ = [
     "BlockDiagramTableResult",
     "BlockDiagramTableRow",
     "ImageInput",
-    "STRATEGY_MINERU_CLAUDE",
-    "STRATEGY_YOLO_CLAUDE",
+    "STRATEGY_MINERU_GLM",
     "STRATEGY_YOLO_GLM",
     "TableLocation",
     "TableRegion",

@@ -66,5 +66,16 @@ benchmark/
 # GitLab Runner
 .runner_system_id
 
+# pytest
+.pytest_cache/
+
 # Local Codex bridge credentials, evidence and correction history
 .codex-runtime/
+
+# Agent3 debug export from the GUI ("Export Agent3 Debug JSON")
+agent3-debug.json
+
+# Local embedding database backups taken before a rebuild
+embedding_backups/
+
+test_scripts/

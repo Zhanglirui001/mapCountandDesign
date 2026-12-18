@@ -425,8 +425,8 @@ Adler, none
 | `racking_pitch` | `Length \| None` | `None` | 该 Node 范围内的支架间距（优先级最高） |
 | `cluster_wire` | `Wire \| None` | `None` | 该 Node 范围内的 LYNX Cluster 延长线线径（优先级最高，但低于 LYNX preset 的配置） |
 | `lynx_preset` | `str \| None` | `None` | 该 Node 范围内引用的 LYNX 产品预设名称（优先级最高，为空时继承 Inv 或 Project 的设置） |
-| `cluster_length` | `Length \| None` | `None` | LYNX Cluster 延长长度 |
-| `box_position` | `float` | `0.0` | 箱子位置 |
+| `total_cab_length` | `Length \| None` | `None` | Box 到 Node 边界的 CAB 测量总长，不含余量 |
+| `special_row` | `float` | `0.0` | 支持小数的 Special Row |
 | `rows` | `list[Row]` | `[]` | 排列表 |
 
 **关键方法**:
@@ -905,8 +905,8 @@ Count Tab 的完整状态。
 | `racking_pitch` | `str` | `""` | project/inv/node | 支架间距（字符串形式） |
 | `lynx_preset_name` | `str` | `""` | project/inv/node | 当前选中的 LYNX preset 名称 |
 | `lynx_preset_options` | `tuple[str, ...]` | `()` | project/inv/node | 可选的 LYNX preset 名称列表 |
-| `cluster_length` | `str` | `""` | node | Cluster 延长长度 |
-| `box_position` | `float` | `0.0` | node | 箱子位置 |
+| `total_cab_length` | `str` | `""` | node | CAB 测量总长 |
+| `special_row` | `float` | `0.0` | node | 支持小数的 Special Row |
 | `racking_entries` | `tuple[tuple[str, str], ...]` | `()` | row | 支架组合条目列表，每项为 `(rackings_name, offset)` |
 | `rackings_options` | `tuple[str, ...]` | `()` | row | 可选支架组合列表 |
 | `identifier_options` | `tuple[tuple[str, str], ...]` | `()` | project/inv/node | 可选长度标识符（(名称, 表达式) 对） |
@@ -1178,7 +1178,7 @@ Project
         ├── racking_pitch: Length (Node级，最高优先级)
         ├── cluster_wire: Wire (Node级，最高优先级)
         ├── lynx_preset: str → 引用 ProductPreset.name (Node级，最高优先级)
-        ├── cluster_length: Length
+        ├── total_cab_length: Length
         └── rows: list[Row]
             └── racking_entries: list[RackingEntry]
                 ├── rackings: str → 引用 Rackings.name
@@ -1273,3 +1273,6 @@ Length     ← 独立原子类型，被几乎所有模型引用
 - `Project._bind_length_identifiers()` 负责遍历所有 Length 并注入标识符引用
 - 支持循环依赖检测：`Project.would_create_length_identifier_cycle()` 使用三色 DFS 检测
 - 支持批量重命名引用：`Project.replace_length_identifier_references()` 基于 token 级别安全替换
+
+
+Agent3 v1.1 的逐页比例尺、关联信息、CAB 测量字段及旧数据迁移规则见 [Agent3 v1.1 接口与迁移](docs/AGENT3_V1_1.md)。

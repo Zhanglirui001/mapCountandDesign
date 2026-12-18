@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -15,6 +16,17 @@ class InvNameMatch:
     agent2_name: str
     agent3_name: str
     similarity: float
+
+
+def inv_identity_key(value: str) -> str:
+    """Identify an INV across case, separators and an optional INV token.
+
+    Used for Agent2 settings and duplicate-name checks. Matching identities
+    never authorizes moving Nodes between their source-page branches.
+    """
+
+    key = re.sub(r"[^A-Z0-9]", "", value.upper())
+    return key[3:] if key.startswith("INV") and len(key) > 3 else key
 
 
 def inv_name_similarity(left: str, right: str) -> float:

@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from .....application.ai_statistics.models import (
+    PROJECT_TYPE_OPTIONS,
     TrackerOcrTotal,
     TrackerQuantity,
     ValidationInvComparison,
@@ -36,7 +37,15 @@ from .....application.ai_statistics.models import (
     ValidationTrackerComparison,
 )
 from .....application.ai_statistics.validation import validation_report_to_export_payload
+from .....application.ai_statistics.validation.lynx_plus_export import (
+    export_lynx_plus_statistics,
+)
+from .....application.ai_statistics.validation.lynx_plus_layout_mock import (
+    LynxPlusLayoutValidationRow,
+    lynx_plus_layout_rows_for_inv,
+)
 from .....i18n import tr
+from .....models.drawing_scale import ScalePpiUnavailable
 from ..widgets import empty_panel
 
 
@@ -46,6 +55,7 @@ _HORIZONTAL_SCROLL_COLUMN_THRESHOLD = 9
 _FILTER_ALL = "all"
 _FILTER_MISMATCH = "mismatch"
 _FILTER_PASSED = "passed"
+_LYNX_PLUS_CLUSTER = PROJECT_TYPE_OPTIONS[1]
 
 
 class ValidationPage(QWidget):
@@ -65,7 +75,8 @@ class ValidationPage(QWidget):
         self.setObjectName("ValidationPage")
         self._report: ValidationReport | None = None
         self._pdf_name: str | None = None
-        self._selected_inv_name = ""
+        self._workflow_project_type = ""
+        self._selected_inv_key: str | tuple[int | None, str] | None = None
         self._inv_filter = _FILTER_ALL
         self._inv_query = ""
         self._visible_inv_comparisons: tuple[ValidationInvComparison, ...] = ()
@@ -184,6 +195,19 @@ class ValidationPage(QWidget):
         self._node_table = _table("nodeDetailsTable")
         self._node_table.itemDoubleClicked.connect(self._emit_node_activated)
         layout.addWidget(self._node_table)
+
+        self._lynx_plus_layout_block = QWidget()
+        lynx_layout = QVBoxLayout(self._lynx_plus_layout_block)
+        lynx_layout.setContentsMargins(0, 0, 0, 0)
+        lynx_layout.setSpacing(8)
+        self._lynx_plus_title = QLabel()
+        self._lynx_plus_title.setObjectName("validationSubTitle")
+        lynx_layout.addWidget(self._lynx_plus_title)
+        self._lynx_plus_table = _table("lynxPlusLayoutTable")
+        lynx_layout.addWidget(self._lynx_plus_table)
+        layout.addWidget(self._lynx_plus_layout_block)
+        self._lynx_plus_layout_block.hide()
+
         self._report_layout.addWidget(section)
 
     def _build_tracker_section(self) -> None:
@@ -200,17 +224,26 @@ class ValidationPage(QWidget):
         layout.addWidget(self._tracker_table)
         self._report_layout.addWidget(section)
 
+    def set_workflow_project_type(self, project_type: str) -> None:
+        project_type = project_type.strip()
+        if project_type == self._workflow_project_type:
+            return
+        self._workflow_project_type = project_type
+        if self._report is not None:
+            self._populate_report()
+
     def set_pdf_name(self, filename: str | None) -> None:
         self._pdf_name = filename
 
     def set_report(self, report: ValidationReport | None) -> None:
+        if report is self._report:
+            return
         self._report = report
         if report is None:
             self._stack.setCurrentIndex(self._EMPTY_INDEX)
+            self._lynx_plus_layout_block.hide()
             self._update_action_buttons()
             return
-        if not self._selected_inv_name and report.inv_comparisons:
-            self._selected_inv_name = report.inv_comparisons[0].inv_name
         self._populate_report()
         self._stack.setCurrentIndex(self._REPORT_INDEX)
         self._update_action_buttons()
@@ -256,6 +289,12 @@ class ValidationPage(QWidget):
                 "3. Tracker Total Validation",
             )
         )
+        self._lynx_plus_title.setText(
+            tr(
+                "ai_statistics.validation.lynx_plus_layout",
+                "LYNX Plus Layout",
+            )
+        )
         if self._report is not None:
             self._populate_report()
 
@@ -268,8 +307,39 @@ class ValidationPage(QWidget):
             }
         return validation_report_to_export_payload(self._report)
 
+    def download_lynx_plus_statistics(self) -> None:
+        if self._report is None:
+            return
+        default_name = Path(default_agent4_export_filename(self._pdf_name)).with_suffix(".xlsx")
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export LYNX Plus Statistics",
+            str(default_name),
+            "Excel Workbook (*.xlsx)",
+        )
+        if not file_path:
+            return
+        target = Path(file_path)
+        if target.suffix.lower() != ".xlsx":
+            target = target.with_suffix(".xlsx")
+        try:
+            export_lynx_plus_statistics(self._report, target)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+            return
+        QMessageBox.information(self, "Exported", f"Statistics saved to:\n{target}")
+
     def _download_final_json(self) -> None:
         if self._report is None:
+            return
+        try:
+            payload = self.final_export_payload()
+        except ScalePpiUnavailable as exc:
+            QMessageBox.warning(
+                self,
+                tr("ai_statistics.validation.download_failed", "Download Failed"),
+                str(exc),
+            )
             return
         file_path, _selected_filter = QFileDialog.getSaveFileName(
             self,
@@ -284,7 +354,7 @@ class ValidationPage(QWidget):
             target = target.with_suffix(".json")
         try:
             target.write_text(
-                json.dumps(self.final_export_payload(), ensure_ascii=False, indent=2),
+                json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except OSError as exc:
@@ -306,7 +376,16 @@ class ValidationPage(QWidget):
     def _import_to_count(self) -> None:
         if self._report is None:
             return
-        self.import_to_count_requested.emit(self.final_export_payload())
+        try:
+            payload = self.final_export_payload()
+        except ScalePpiUnavailable as exc:
+            QMessageBox.warning(
+                self,
+                tr("ai_statistics.validation.import_failed", "Import Failed"),
+                str(exc),
+            )
+            return
+        self.import_to_count_requested.emit(payload)
 
     def _update_action_buttons(self) -> None:
         enabled = self._report is not None
@@ -321,6 +400,77 @@ class ValidationPage(QWidget):
         self._populate_inv_table(self._filtered_inv_comparisons(), tracker_types)
         self._populate_tracker_table(self._report.tracker_comparisons)
         self._update_summary()
+
+    def _lynx_plus_cluster_active(self) -> bool:
+        return self._workflow_project_type == _LYNX_PLUS_CLUSTER
+
+    def _populate_lynx_plus_layout_table(
+        self,
+        rows: tuple[LynxPlusLayoutValidationRow, ...],
+    ) -> None:
+        headers = [
+            tr("ai_statistics.validation.col.node", "Node"),
+            tr(
+                "ai_statistics.validation.col.associated_box",
+                "Associated\nBox",
+            ),
+            tr(
+                "ai_statistics.validation.col.box_position",
+                "Box Position",
+            ),
+            tr(
+                "ai_statistics.validation.col.total_horizontal_cab",
+                "Total Horizontal\nCAB Length",
+            ),
+            tr(
+                "ai_statistics.validation.col.total_vertical_cab",
+                "Total Vertical\nCAB Length",
+            ),
+            tr(
+                "ai_statistics.validation.col.rows_crossed",
+                "Rows Crossed\n(R)",
+            ),
+            tr(
+                "ai_statistics.validation.col.special_row",
+                "Special\nRow",
+            ),
+            tr("ai_statistics.validation.col.status", "Status"),
+        ]
+        self._lynx_plus_table.clearContents()
+        self._lynx_plus_table.setRowCount(0)
+        _set_wrapped_table_headers(self._lynx_plus_table, headers)
+        self._lynx_plus_table.setRowCount(len(rows))
+        for row_index, row in enumerate(rows):
+            _set_item(self._lynx_plus_table, row_index, 0, row.node_name)
+            _set_item(self._lynx_plus_table, row_index, 1, row.associated_box)
+            _set_auto_metric_cell(
+                self._lynx_plus_table,
+                row_index,
+                2,
+                row.box_position_text,
+                auto=row.total_cab_auto,
+            )
+            _set_auto_metric_cell(
+                self._lynx_plus_table,
+                row_index,
+                3,
+                row.horizontal_cab_text,
+                auto=row.horizontal_cab_auto,
+            )
+            _set_auto_metric_cell(
+                self._lynx_plus_table,
+                row_index,
+                4,
+                row.vertical_cab_text,
+                auto=row.vertical_cab_auto,
+            )
+            _set_item(self._lynx_plus_table, row_index, 5, str(row.rows_crossed))
+            special = row.special_row
+            if special.casefold() in {"none", ""}:
+                special = tr("ai_statistics.validation.special_row_none", "None")
+            _set_item(self._lynx_plus_table, row_index, 6, special)
+            _set_status_item(self._lynx_plus_table, row_index, 7, row.passed)
+        _fit_lynx_plus_layout_table(self._lynx_plus_table, len(rows))
 
     def _populate_ocr_table(self, rows: tuple[TrackerOcrTotal, ...]) -> None:
         power_columns = _power_columns(rows)
@@ -368,7 +518,7 @@ class ValidationPage(QWidget):
         self._inv_table.setRowCount(len(rows))
         selected_row = 0
         for row_index, row in enumerate(rows):
-            if row.inv_name == self._selected_inv_name:
+            if _inv_selection_key(row) == self._selected_inv_key:
                 selected_row = row_index
             _set_item(self._inv_table, row_index, 0, row.inv_name)
             _set_item(
@@ -392,10 +542,9 @@ class ValidationPage(QWidget):
             _set_diff_item(self._inv_table, row_index, next_column + 2, row.diff)
             _set_status_item(self._inv_table, row_index, next_column + 3, row.passed)
         if rows:
-            self._selected_inv_name = rows[selected_row].inv_name
+            self._selected_inv_key = _inv_selection_key(rows[selected_row])
             self._inv_table.selectRow(selected_row)
         else:
-            self._selected_inv_name = ""
             self._inv_table.clearSelection()
         self._inv_table.blockSignals(False)
         _fit_table(self._inv_table, max_visible_rows=6)
@@ -405,22 +554,49 @@ class ValidationPage(QWidget):
         if self._report is None:
             return
         current_row = self._inv_table.currentRow()
-        if current_row >= 0 and self._inv_table.item(current_row, 0) is not None:
-            self._selected_inv_name = self._inv_table.item(current_row, 0).text()
-        selected = next(
-            (
-                row
-                for row in self._visible_inv_comparisons
-                if row.inv_name == self._selected_inv_name
-            ),
-            self._visible_inv_comparisons[0]
-            if self._visible_inv_comparisons
-            else None,
-        )
+        if 0 <= current_row < len(self._visible_inv_comparisons):
+            selected = self._visible_inv_comparisons[current_row]
+        else:
+            selected = next(
+                (
+                    row
+                    for row in self._visible_inv_comparisons
+                    if _inv_selection_key(row) == self._selected_inv_key
+                ),
+                self._visible_inv_comparisons[0]
+                if self._visible_inv_comparisons
+                else None,
+            )
+        if selected is not None:
+            self._selected_inv_key = _inv_selection_key(selected)
         tracker_types = _tracker_types(self._report)
         nodes = selected.nodes if selected is not None else ()
         self._visible_node_comparisons = nodes
         self._populate_node_table(nodes, tracker_types)
+        self._sync_lynx_plus_layout_table(selected)
+
+    def _sync_lynx_plus_layout_table(
+        self,
+        selected: ValidationInvComparison | None,
+    ) -> None:
+        if (
+            not self._lynx_plus_cluster_active()
+            or self._report is None
+            or selected is None
+        ):
+            self._lynx_plus_layout_block.hide()
+            return
+        node_names = tuple(node.node_name for node in selected.nodes)
+        layout_rows = lynx_plus_layout_rows_for_inv(
+            self._report.reviewed_tree,
+            selected.inv_name,
+            node_names=node_names,
+        )
+        if not layout_rows:
+            self._lynx_plus_layout_block.hide()
+            return
+        self._lynx_plus_layout_block.show()
+        self._populate_lynx_plus_layout_table(layout_rows)
 
     def _populate_node_table(
         self,
@@ -569,6 +745,12 @@ class ValidationPage(QWidget):
             button.style().polish(button)
 
 
+def _inv_selection_key(row: ValidationInvComparison) -> str | tuple[int | None, str]:
+    """Keep same-named page branches distinct across redraws and review edits."""
+
+    return row.recognition_id or (row.page, row.inv_name)
+
+
 def default_agent4_export_filename(
     pdf_name: str | None,
     *,
@@ -647,6 +829,35 @@ def _table(object_name: str) -> QTableWidget:
     return table
 
 
+def _set_wrapped_table_headers(
+    table: QTableWidget,
+    headers: list[str],
+) -> None:
+    table.setColumnCount(len(headers))
+    header = table.horizontalHeader()
+    header.setFixedHeight(52)
+    for column, label in enumerate(headers):
+        item = QTableWidgetItem(label)
+        item.setTextAlignment(
+            Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter
+        )
+        table.setHorizontalHeaderItem(column, item)
+
+
+def _fit_lynx_plus_layout_table(table: QTableWidget, row_count: int) -> None:
+    header = table.horizontalHeader()
+    table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+    for column in range(table.columnCount()):
+        header.setSectionResizeMode(column, QHeaderView.ResizeMode.Stretch)
+    visible_rows = max(row_count, 1) if row_count else 1
+    visible_rows = min(visible_rows, 8)
+    for row in range(row_count):
+        table.setRowHeight(row, _TABLE_ROW_HEIGHT)
+    height = header.height() + visible_rows * _TABLE_ROW_HEIGHT + table.frameWidth() * 2
+    table.setMinimumHeight(height)
+    table.setMaximumHeight(height + 24)
+
+
 def _set_item(
     table: QTableWidget,
     row: int,
@@ -671,7 +882,7 @@ def _set_item(
     table.setItem(row, column, item)
 
 
-def _set_diff_item(table: QTableWidget, row: int, column: int, value: int) -> None:
+def _set_diff_item(table: QTableWidget, row: int, column: int, value: int | float) -> None:
     text = f"+{value}" if value > 0 else str(value)
     _set_item(table, row, column, text)
     item = table.item(row, column)
@@ -683,6 +894,36 @@ def _set_diff_item(table: QTableWidget, row: int, column: int, value: int) -> No
     else:
         item.setForeground(QColor("#dc2626"))
         item.setBackground(QColor("#fee2e2"))
+
+
+def _set_auto_metric_cell(
+    table: QTableWidget,
+    row: int,
+    column: int,
+    value: float | str,
+    *,
+    auto: bool,
+) -> None:
+    cell = QWidget()
+    layout = QHBoxLayout(cell)
+    layout.setContentsMargins(8, 0, 8, 0)
+    layout.setSpacing(6)
+    layout.addStretch(1)
+    text = value if isinstance(value, str) else f"{value:.2f}"
+    value_label = QLabel(text)
+    value_label.setAlignment(
+        Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignCenter
+    )
+    layout.addWidget(value_label, 0, Qt.AlignmentFlag.AlignCenter)
+    if auto:
+        badge = QLabel(tr("ai_statistics.validation.auto", "Auto"))
+        badge.setObjectName("statusBadge")
+        badge.setProperty("status", "confirmed")
+        badge.style().unpolish(badge)
+        badge.style().polish(badge)
+        layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignCenter)
+    layout.addStretch(1)
+    table.setCellWidget(row, column, cell)
 
 
 def _set_status_item(table: QTableWidget, row: int, column: int, passed: bool) -> None:

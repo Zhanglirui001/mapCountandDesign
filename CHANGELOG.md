@@ -1,5 +1,163 @@
 # Changelog
 
+## 1.8.0
+
+### Features
+- feat: update YOLO model to v26s and implement bounding box expansion
+- feat: 将Agent2表格识别切换到GLM5.3flash
+- feat: 使用openrouter GLM5.3Flash进行Node名称提取、串数识别、Review
+- feat: enhance Agent2 to support OpenRouter GLM model and update configuration
+- feat: openrouter interface
+- feat: update YOLO confidence thresholds and add bounding box expansion ratio
+- feat: add bedrock_max_tokens configuration and enhance JSON extraction retries
+- feat: add rerun validation and invalidation for Agent1, Agent2, and Agent3 stages
+- feat: add progress validation and invalidation for Agent2 and downstream stages
+- feat: implement overall site extraction retry mechanism with MinerU strategy
+- feat: refine INV list processing to exclude AREA, BLOCK, and ZONE labels
+- feat: enhance overall site recognition with table bounding box labels and completeness diagnostics
+- feat: add support for INV string counts in overall site recognition
+- feat: implement batch processing for overall site recognition with Claude integration
+- feat: enhance YOLO detection with weak INV confidence and companion ROI logic
+- feat: integrate YOLO model for overall site layout detection and enhance configuration
+- feat: enhance InfoRecognitionPage with review status and page number tracking
+- feat: add localized status translations and update UI labels in InfoRecognitionPage
+- feat: implement responsive layout for tracker review table and update tests
+- feat: add editable tracker review table with row/column management and UI enhancements
+- feat: enhance InfoRecognitionPage with tracker editing functionality and UI improvements
+- feat: update info recognition stage to require confirmation and enhance UI translations
+- feat: add support for positive east and west orientations in panel calculations and UI
+- feat: sort results by inv_list and page_number in InfoRecognitionPage
+- feat: update consolidated pages display and translations for improved clarity
+- feat: add translations and update classification page UI for better user experience
+- feat: enhance scroll behavior for combo boxes and results display
+- feat: implement cancellation handling for Agent2 processes and update related classes
+- feat: yolo recognize block diagramme
+- feat: yolo recognize block diagramme
+- feat: add error handling for blank and irrelevant PDFs in AI statistics workflow
+- feat: add validation for negative and decimal values in tracker counts with user feedback
+- feat: update INV identifier handling to preserve first-column PCS values and improve test coverage
+- feat: refine INV summary interpretation logic for improved extraction accuracy
+- feat: enhance INV selection logic and add retry mechanism for invalid identifiers
+- feat: add image transport helpers for Bedrock integration
+- feat: Implement the basic functions of Agent3
+- feat: Enhance tracker column handling and add retry logic for incomplete columns
+- feat: Consolidate duplicate overall-site pages and enhance tracker extraction logic
+- feat: Update orientation options and enhance UI elements in InfoRecognitionPage
+- feat: Enhance INV identifier extraction and recognition process in Agent2OverallSiteRecognizer
+- feat: Enhance Agent2 review process with orientation selection and high-resolution image handling
+- feat: Add build_agent4_validation_input function and integrate into AIStatisticsWorkflow
+- feat: Implement OpenAI-compatible Responses API integration for Qwen LLM provider
+- feat: Agent3
+- feat: Enhance overall site extraction with improved module handling and UI updates
+- feat: Enhance Agent2 overall site recognition with progress tracking and improved error handling
+- feat: validation for AI statistics
+- feat: Implement Agent2 for overall site extraction and integrate with Qwen API
+- feat: Add high-resolution page images and update classification output structure
+- feat: Add page preview functionality with zoom controls and responsive card layout
+- feat: ocr read string number in block
+- feat: Enhance Agent1 page classification with thumbnail support and improved rendering logic
+- feat: Implement Agent1 page classification with category vectors and PDF rendering
+
+### Fixes
+- fix: 调整报错输出优先级
+- fix: 保留 Agent3 页面归属并检测 INV 重名及排距异常
+- fix: update overall_schedule and block_schedule models to yolov26s format
+- fix: 添加issue定义文件，集中管理issue类型
+- fix: update overall_schedule model to yolov26s and adjust related configurations
+- fix: 改善表格编辑体验
+- fix: 调整无review后的INV兜底逻辑，降低空INV名出现概率
+- fix: 允许任意调整Agent3中的窗口大小
+- fix: 修复未将OCR识别表格中的Node完整传到Agent4的问题
+- fix: 测试性能改进
+- fix: 易用性改进，允许用户双击Agent4中的行跳转到Agent3中对应页面和Node，允许用户右键消除issue
+- fix: 修复Agent3与Agent4修改后串数不同步问题
+- fix: 提供review开关
+- fix: 表格识别回退旧模型
+- fix: 允许模型在无匹配Node名时返回No Match
+- fix: 回退MinerU时，取与YOLO框的交集最大者；否则将所有识别结果以多图形式发送给表格提取模型，以避免类型判断错误导致的表格识别失败
+- fix: Yolo回退MinerU不再比较交并比
+- fix: Row名称旁显示offset
+- fix: agent3稳定性改进
+- fix: 修复过于缓慢的测试
+- fix: 修复修改串数后Agent4中显示为零的问题
+- fix: 修复Agent3意外覆盖OCR串数值的问题
+- fix: 修复新增row不可编辑racking entry的问题
+- fix: Agent3并发性能提升
+- fix: load bundled .env reliably in Windows EXE builds
+- fix: issue分图显示，添加搜索功能
+- fix: 修复节点属性编辑栏apply按钮失效问题
+- fix: 添加Claude审核和INV命名
+- fix: 支持东西走向Tracker
+- fix: 收紧Tracker检测模型的IoU阈值
+- fix: 将Box匹配到最近的无Box Node
+- fix: 添加了INV名称的模糊匹配
+- fix: 取消键立刻中断
+- fix: 强化Agent3检测框高亮样式
+- fix: 优化Agent3预览缩放与页面导航
+- fix: Agent3快捷新增项沿用Count自动命名
+- fix: 从Row汇总Node串数和Tracker数量
+- fix: 修复单Row的Box位置计算
+- fix: 多box的node标红
+- fix: GUI显示面板安装方向与Agent2保持一致；恢复mineru_qwen.py
+- fix: 修复内存泄露问题
+- fix: Overlapping recognition boxes are highlighted in red
+- fix: Fix polarity determination issue
+- fix: Repair panel installation direction description
+- fix: Remove unnecessary slashes from InfoRecognitionPage display
+- fix: Remove unused tracker_strings from SAMPLE_AGENT2_TOTALS and update validation test
+- fix: 将Single Line的绘制方向改为横向
+- fix: 修复外部主线铝漏传首个支线坐标导致的长度值缺失
+
+### Other
+- chore: merge conflict
+- chore: update node-tracker yolo model
+- chore: add max_det params
+- test: 应用/UI/客户端测试文档化
+- test: 产品/电气计算测试文档化，共享工厂替换私有副本
+- test: 其余 Agent 测试文档化与用例合并
+- test: Agent2/Agent3 测试文档化与参数化合并
+- test: updater 通道路径改用公开 API 验证，强化 latest 标签断言
+- test: 提取共享测试基建
+- chore: deploy for line enhance
+- Revert "feat: enhance Agent2 to support OpenRouter GLM model and update configuration"
+- chore: update block schedule yolo
+- chore: remove string number in Agent2
+- chore: indepedent openrouter model
+- chore: optimize yolo
+- chore: yolo low confidence
+- chore: prepare v1.0 SIT merge request
+- refactor: streamline overall site recognition process with new page preparation and extraction methods
+- refactor: remove bbox completeness diagnostics and related tests
+- refactor: remove companion ROI logic and update related tests
+- refactor: update YOLO fallback confidence and enhance overall site recognition workflow
+- chore: prepare v1.0 SIT integration
+- chore: env for CI
+- chore: optimize yolo recognize
+- chore: compatible with mac
+- chore: simplify depoly
+- chore: update drawing classification minimum score to 0.675 for improved candidate review
+- refactor: remove unused dataclass and error class; improve error handling for missing base URL
+- chore: clear unused service
+- Fix test assertions and update mock data for agent2 overall site tests
+- chore: 本地打包
+- refactor: 新增node label目录，从service.py迁出Node名称逻辑，表格识别统一到mineu-claude.py，移除mineru-qwen.py
+- chore: 模型更新
+- chore: 在CI中为SIT分支打包
+- Refactor Agent2 overall site extraction to use Claude Vision for table extraction
+- chore: link workflow
+- WIP: Agent3
+- Enhance PDF rendering and classification performance with lazy loading and multiprocessing
+- WIP: Agent3
+- Refactor InfoRecognitionPage and enhance UI components
+- chore: validation page
+- chore: optimize structure
+- optimize: block diagram ocr structure
+- optimize: ai structure
+- Merge branch 'v1.0-SIT' of http://192.168.5.6:3040/backend/count-and-design into lirui
+- Merge branch 'v1.0-SIT' of http://192.168.5.6:3040/backend/count-and-design into lirui
+- 恢复OCR服务和截图选择功能（撤销 a02ed31）
+- 移除OCR服务相关代码和依赖
+
 ## 1.7.10
 
 ### Fixes

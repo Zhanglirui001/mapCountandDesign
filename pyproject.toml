@@ -7,19 +7,37 @@ dependencies = [
     "pyside6>=6.8",
     "openpyxl>=3.1",
     "requests>=2.31",
+    "httpx>=0.28.1,<1",
     "ortools>=9.14",
     "pillow>=12.3.0",
+    "pydantic>=2,<3",
     "pypdfium2>=5.12.1",
     "ultralytics>=8.3.0",
-    "onnxruntime>=1.20.0",
+    # WebGPU's native plugin requires ORT >=1.24.4. Intel Macs retain CPU-only ORT.
+    "onnxruntime>=1.24.4; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "onnxruntime>=1.23.2,<1.24; sys_platform == 'darwin' and platform_machine == 'x86_64'",
+    "onnxruntime-ep-webgpu>=0.5.0,<0.6; (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64')) or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "onnx>=1.17.0",
     "lap>=0.5.12",
     "opencv-python-headless>=4.8",
+    "numpy>=2.4.6",
+    "scipy>=1.17.1",
+    "pycocotools>=2.0.11",
 ]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[project.scripts]
+cand = "count_and_design.workspace.cli:main"
+
+[tool.uv]
+# A source run and the packaged EXE must share one interpreter, including its
+# OpenSSL build: PyInstaller packages the DLLs of the interpreter it runs on.
+# .python-version pins the version and this forbids falling back to a system
+# Python whose OpenSSL differs from the uv-managed one.
+python-preference = "only-managed"
 
 [project.optional-dependencies]
 mcp = ["mcp>=1.20,<2"]
@@ -31,9 +49,28 @@ pattern = "__version__ = ['\"](?P<version>[^'\"]+)['\"]"
 [tool.hatch.build.targets.wheel]
 packages = ["src/count_and_design"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"integrations/codex/skills/count-design-review" = "count_and_design/resources/codex/skills/count-design-review"
+
 [dependency-groups]
 dev = [
     "pytest>=9.0.3",
     "pyinstaller>=6.0",
     "pytest-xdist>=3.8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Keep the ten slowest tests visible on every run so a runtime regression is
+# noticed while it is still small.
+addopts = "--durations=10"
+# Registered names stop the PytestUnknownMarkWarning noise and, more
+# importantly, let "pytest -m integration" select the process-level tier.
+markers = [
+    "live_configuration: explicitly use the developer deployment for live E2E",
+    "unit: pure logic, no Qt widgets and no child processes (milliseconds)",
+    "integration: real Qt widgets, subprocesses or multiprocessing (seconds)",
+    "regression: pins a bug that shipped, kept to stop it coming back",
+    "e2e: needs a real drawing through COUNT_AND_DESIGN_E2E_PDF",
+    "slow: needs real models or external services",
 ]

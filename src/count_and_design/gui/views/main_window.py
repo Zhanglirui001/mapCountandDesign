@@ -1,5 +1,7 @@
 """Main application window."""
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
@@ -21,6 +23,7 @@ from ..controllers import (
     UpdateCheckController,
     VoltageNavigationController,
 )
+from ..window_tasks import WindowTasks
 from ..tooltips import TooltipManager
 from ..viewmodels import AppViewModel
 from . import (
@@ -38,10 +41,16 @@ from . import (
 class MainWindow(QMainWindow):
     """Main application window with tabs."""
 
-    def __init__(self) -> None:
+    def __init__(self, runtime_dir: Path | None = None) -> None:
         super().__init__()
         self.resize(1200, 800)
-        self._view_model = AppViewModel()
+        self.runtime_dir = (
+            Path(runtime_dir)
+            if runtime_dir is not None
+            else Path.cwd() / ".codex-runtime"
+        )
+        self._view_model = AppViewModel(self.runtime_dir)
+        self._closing_tasks = WindowTasks(self)
         self._i18n = TranslationManager.instance()
         self._tooltip_manager = TooltipManager.instance()
         self._file_controller = ProjectFileController(self, self._view_model)
@@ -63,6 +72,19 @@ class MainWindow(QMainWindow):
         self._version_label: QLabel | None = None
         self._ocr_action: QAction | None = None
         self._setup_ui()
+        from ..controllers.project_history import ProjectHistoryController
+        from .project_history import ProjectHistoryTab
+        self._project_history = ProjectHistoryController(self._view_model, self._ai_statistics_tab, self)
+        self._project_history_tab = ProjectHistoryTab(
+            self._project_history, lambda: self._tabs.setCurrentIndex(0), self)
+        self._tabs.addTab(self._project_history_tab, tr("tab.project_history", "History Projects"))
+        self._project_history.saved.connect(self._show_history_saved)
+        self._project_history.failed.connect(self._show_history_autosave_error)
+        self._project_history.agent3_draft_changed.connect(self._show_agent3_draft)
+        self._project_history.close_ready.connect(self.close, Qt.ConnectionType.QueuedConnection)
+        self._view_model.save_history = self._project_history.flush
+        self._view_model.request_history_save = self._project_history.request_save
+        self._view_model.history_is_active = lambda: self._project_history.project_id is not None
         self._setup_menu()
         self._setup_status_bar()
         self._product_export_controller = ProductExportController(
@@ -112,6 +134,7 @@ class MainWindow(QMainWindow):
             self._voltage_navigation.on_issues_changed
         )
         self._view_model.state_changed.connect(self._render_state)
+        self._view_model.external_change.connect(self._show_external_change)
         self._i18n.language_changed.connect(self._on_language_changed)
         self._render_state(self._view_model.state)
 
@@ -119,6 +142,18 @@ class MainWindow(QMainWindow):
     def _active_voltage_fingerprint(self) -> tuple[object, ...] | None:
         """Compatibility hook retained for existing integration tests."""
         return self._voltage_navigation.active_fingerprint
+
+    @property
+    def gateway(self):
+        """Workspace command/query gateway bound to this window."""
+
+        return self._view_model.gateway
+
+    @property
+    def workspace(self):
+        """Authoritative workspace state for this window."""
+
+        return self._view_model.workspace
 
     # ── UI setup ─────────────────────────────────────────────────────────
 
@@ -131,7 +166,9 @@ class MainWindow(QMainWindow):
 
         self._tabs = QTabWidget()
 
-        self._ai_statistics_tab = AIStatisticsTab()
+        self._ai_statistics_tab = AIStatisticsTab(
+            view_model=self._view_model.ai_statistics_vm
+        )
         self._tabs.addTab(
             self._ai_statistics_tab,
             tr("tab.ai_statistics", "AI Statistics"),
@@ -246,6 +283,12 @@ class MainWindow(QMainWindow):
             return
         self._version_label.setText(f"v{self._update_controller.running_version}")
 
+    def show_status_notice(self, message: str, timeout_ms: int | None = None) -> None:
+        """Show a transient status-bar notice (configuration warnings)."""
+        from count_and_design.application.config import ExecutionConfig
+        timeout_ms = ExecutionConfig.from_env().status_notice_duration_ms if timeout_ms is None else timeout_ms
+        self.statusBar().showMessage(message, timeout_ms)
+
     # ── Menu rebuilders ──────────────────────────────────────────────────
 
     def _rebuild_language_menu(self) -> None:
@@ -313,6 +356,7 @@ class MainWindow(QMainWindow):
     def _on_language_changed(self, _locale: str) -> None:
         self._view_model.refresh_window_state()
         self._update_tab_labels()
+        self._project_history_tab.retranslate()
 
     def _update_tab_labels(self) -> None:
         if self._tabs is None:
@@ -324,6 +368,7 @@ class MainWindow(QMainWindow):
         self._tabs.setTabText(4, tr("tab.product_presets", "Product Presets"))
         self._tabs.setTabText(5, tr("tab.pv_panels", "PV Panels"))
         self._tabs.setTabText(6, tr("tab.history", "History"))
+        self._tabs.setTabText(7, tr("tab.project_history", "History Projects"))
 
     def _on_tab_changed(self, index: int) -> None:
         # AI Statistics owns no project ViewModel. Translate the visible
@@ -362,8 +407,15 @@ class MainWindow(QMainWindow):
             self._view_model.add_inv(name)
 
     def _render_state(self, state) -> None:
-        window_id = getattr(self, "_mcp_window_id", None)
-        self.setWindowTitle(f"{state.title} [{window_id}]" if window_id else state.title)
+        self.setWindowTitle(state.title)
+
+    def _show_external_change(self, source, operation):
+        if source == "CLI" and operation == "attach_cli":
+            self.show_status_notice(tr("workspace.cli_connected", "CLI connected"))
+            return
+        self.show_status_notice(tr(
+            "workspace.external_change", "{source} updated the project"
+        ).format(source=source))
 
     def _import_and_merge(self) -> None:
         self._file_controller.import_and_merge()
@@ -394,14 +446,46 @@ class MainWindow(QMainWindow):
     def _generate_products(self) -> None:
         self._product_export_controller.run()
 
+    def _show_history_saved(self, _project_id: str) -> None:
+        if not self._project_history.has_agent3_draft:
+            self.statusBar().showMessage(tr("project_history.saved", "Saved"))
+
+    def _show_agent3_draft(self, dirty: bool) -> None:
+        message = tr("project_history.agent3_unsaved", "Agent3 edits are unsaved")
+        if dirty:
+            self.statusBar().showMessage(message)
+        elif self.statusBar().currentMessage() == message:
+            self.statusBar().clearMessage()
+
+    def _show_history_autosave_error(self, error: str) -> None:
+        self.statusBar().showMessage(tr(
+            "project_history.autosave_failed", "History save failed. Use Save to retry. {error}",
+        ).format(error=error))
+
     def closeEvent(self, event) -> None:
-        if not self._ai_statistics_tab._view_model.shutdown():
-            event.ignore()
-            return
+        ai = self._ai_statistics_tab._view_model
         if (
-            self._count_tab is not None
-            and not self._count_tab.shutdown_voltage_calculation()
+            self._closing_tasks.running or ai.file_tasks.running
+            or self._view_model.file_tasks.running
         ):
             event.ignore()
             return
+        if self._project_history.defer_close() or self._project_history.busy:
+            event.ignore()
+            return
+        try:
+            checkpoint = self._project_history.flush()
+            self._project_history.ensure_current(checkpoint)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("project_history.error", "Project History Error"), str(exc))
+            event.ignore()
+            return
+        if self._count_tab is not None and not self._count_tab.shutdown_voltage_calculation():
+            event.ignore()
+            return
+        if not self._closing_tasks.run(self.workspace.shutdown):
+            event.ignore()
+            return
+        ai.shutdown()
+        self._view_model.release_session()
         super().closeEvent(event)

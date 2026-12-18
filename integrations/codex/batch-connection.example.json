@@ -1,0 +1,6 @@
+{
+  "command": "C:\\Data\\2D_design\\count-and-design\\.venv\\Scripts\\python.exe",
+  "args": ["-m", "count_and_design.integration.mcp_server"],
+  "cwd": "C:\\Data\\2D_design\\count-and-design",
+  "env": {"COUNT_DESIGN_PROJECT_ROOT": "C:\\Data\\2D_design\\count-and-design"}
+}

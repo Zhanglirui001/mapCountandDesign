@@ -1,5 +1,21 @@
 """Agent3 (Element Recognition) capabilities."""
 
+from .cab_contracts import (
+    CabSegment,
+    ClusterBoxProvider,
+    ClusterRegionProvider,
+    LynxDiagnostic,
+    LynxPageEvidence,
+    LynxPageProvider,
+    MatchedBox,
+    PageScaleProvider,
+)
+from .lynx_providers import (
+    CompositeLynxPageProvider,
+    JsonLynxPageProvider,
+    TiledCabDetector,
+)
+
 from .contracts import (
     AGENT3_PROGRESS_STEP_ORDER,
     Agent3Cancelled,
@@ -16,8 +32,14 @@ from .contracts import (
     NodeStringTableRow,
     PanelOrientation,
     RecognitionIssue,
-    RecognitionIssueSeverity,
+    RecognitionIssueLevel,
+    RecognitionIssueStage,
     TrackerDefinition,
+)
+from .issue_causality import (
+    RecognitionIssueGroup,
+    build_issue_groups,
+    resolve_issue_causality,
 )
 from .service import (
     Agent3ElementRecognizer,
@@ -39,19 +61,8 @@ from .inv_name_matching import (
     inv_name_similarity,
     match_inv_names,
 )
-from .node_label import (
-    NodeNameReviewCandidate,
-    NodeNameReviewError,
-    NodeNameReviewer,
-    NodeNameReviewResult,
-    ParsedNodeNameReview,
-    build_node_name_review_prompt,
-    parse_node_name_review_response,
-    parse_node_name_review_result,
-)
 from .block_diagram_table import (
-    STRATEGY_MINERU_CLAUDE,
-    STRATEGY_YOLO_CLAUDE,
+    STRATEGY_MINERU_GLM,
     STRATEGY_YOLO_GLM,
     BlockDiagramTableError,
     BlockDiagramTableRecognizer,
@@ -61,6 +72,17 @@ from .block_diagram_table import (
 )
 
 __all__ = [
+    "CabSegment",
+    "ClusterBoxProvider",
+    "ClusterRegionProvider",
+    "LynxDiagnostic",
+    "LynxPageEvidence",
+    "LynxPageProvider",
+    "MatchedBox",
+    "PageScaleProvider",
+    "CompositeLynxPageProvider",
+    "JsonLynxPageProvider",
+    "TiledCabDetector",
     "AGENT3_PROGRESS_STEP_ORDER",
     "Agent3Cancelled",
     "Agent3ElementRecognizer",
@@ -86,16 +108,14 @@ __all__ = [
     "InvRecognitionSettings",
     "InvNameMatch",
     "NodeStringTableRow",
-    "NodeNameReviewCandidate",
-    "NodeNameReviewError",
-    "NodeNameReviewer",
-    "NodeNameReviewResult",
-    "ParsedNodeNameReview",
     "PanelOrientation",
     "RecognitionIssue",
-    "RecognitionIssueSeverity",
-    "STRATEGY_MINERU_CLAUDE",
-    "STRATEGY_YOLO_CLAUDE",
+    "RecognitionIssueLevel",
+    "RecognitionIssueStage",
+    "RecognitionIssueGroup",
+    "build_issue_groups",
+    "resolve_issue_causality",
+    "STRATEGY_MINERU_GLM",
     "STRATEGY_YOLO_GLM",
     "TrackerDefinition",
     "build_agent3_debug_payload",
@@ -107,7 +127,4 @@ __all__ = [
     "best_agent2_inv_match",
     "inv_name_similarity",
     "match_inv_names",
-    "build_node_name_review_prompt",
-    "parse_node_name_review_response",
-    "parse_node_name_review_result",
 ]

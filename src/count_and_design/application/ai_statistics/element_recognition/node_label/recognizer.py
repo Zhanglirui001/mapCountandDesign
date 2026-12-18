@@ -3,10 +3,13 @@
 This module owns the full Node-name pipeline that used to be scattered
 through :mod:`..service`:
 
-- Crop reading: one original-orientation Node crop is read with the vision
+- Crop reading: one original-orientation Node crop is read either with an
+  injected MinerU OCR service (deterministic tests), by scoring the page's
+  schedule rows on the System One decision service, or with the vision
   provider selected by ``LLM_PROVIDER`` (LAN Qwen by default, an OpenRouter
-  model when set to ``openrouter``), or with an injected MinerU OCR service
-  for deterministic tests.
+  model when set to ``openrouter``). ``AGENT3_NODE_NAME_PROVIDER`` selects
+  between the two model paths; the shipped default is ``llm``. An explicit
+  System One no-match falls back to OpenRouter transcription.
 - Reading selection: confidence/text-quality voting across the recorded
   orientation readings.
 - No match: a crop with no name tied to the page table is answered with an
@@ -17,6 +20,15 @@ through :mod:`..service`:
 """
 
 from __future__ import annotations
+
+from count_and_design.application.config import RecognitionTimeouts
+from count_and_design.application.ai.llm.deadline import (
+    recognition_deadline,
+    report_provider_status,
+    request_timeout,
+)
+
+from count_and_design.application.config import Agent3RuntimeConfig
 
 import json
 import re
@@ -30,19 +42,26 @@ from PIL import Image
 
 from ....ai import BoundingBox
 from ....ai.llm import (
+    LlmProvider,
     OpenRouterLlmProvider,
     QwenLlmProvider,
     create_llm_provider_from_env,
 )
 
 from ..contracts import NodeStringTableRow
+from .systemone_reader import (
+    SystemOneNodeNameReader,
+    node_name_provider,
+    normalize_node_name_provider,
+)
+
 
 # Equipment-name components used for order-insensitive matching. CAD labels
 # and schedule tables frequently print the same name with opposite token
 # order ("-CBX- INV11A101 01" vs "INV11A101-CBX-01").
 _INV_ID_PATTERN = re.compile(r"[0-9]{1,6}[A-Z][0-9]{1,6}")
 _NUMBER_PATTERN = re.compile(r"[0-9]{1,6}")
-_EQUIPMENT_TOKEN_PATTERN = re.compile(r"\b(CBX|LBD|LYNX)\b")
+_EQUIPMENT_TOKEN_PATTERN = re.compile(r"(?<![A-Z])(CBX|CMB|CB|LBD|LYNX)(?![A-Z])")
 
 # Keys a MinerU payload may use to expose a per-request confidence. Current
 # deployments return none of these; the lookup exists so a future field is
@@ -62,6 +81,8 @@ _CONFIDENCE_KEYS = frozenset(
 # the Agent3 contract.
 _NODE_NAME_SYSTEM_PROMPT = (
     "You read equipment labels from engineering drawings. "
+    "The request has a short {seconds}-second time limit. Read the label quickly and "
+    "output the result immediately, without extended reasoning. "
     "Return only the Node name, or the literal No Match when the crop shows "
     "no name, with no explanation."
 )
@@ -70,6 +91,15 @@ _NODE_NAME_SYSTEM_PROMPT = (
 # no-match answer instead of a guessed name. The pipeline turns that answer
 # into an empty reading, so these spellings all mean "no name".
 _NO_MATCH_MARKER = "No Match"
+_NODE_NAME_TRANSCRIPTION_PROMPT = (
+    "Transcribe the complete Node equipment identifier printed in the target "
+    "region, including any shortened spelling and the final sequence number. "
+    "Read horizontal or vertical text in its printed order. "
+    "Copy the identifier as printed, including its separators. "
+    "Ignore neighboring equipment labels, cable "
+    "references, quantities and dimensions. Return only that identifier. If "
+    "the target region has no single readable identifier, return only No Match."
+)
 _NO_MATCH_MARKERS = frozenset(
     {
         "no match",
@@ -86,21 +116,70 @@ _NO_MATCH_MARKERS = frozenset(
 
 
 class NodeNameRecognizer:
-    """Read one Node label crop via injected MinerU OCR or the vision LLM.
+    """Read one Node label crop via injected MinerU OCR or a model reader.
 
     The production provider is created lazily: ``qwen`` stays injectable
     (and falsy) until the first real crop is read, so tests can observe an
-    uninitialized recognizer without touching network configuration.
+    uninitialized recognizer without touching network configuration. The
+    same rule applies to the System One decision reader behind
+    ``AGENT3_NODE_NAME_PROVIDER=systemone``.
     """
 
     def __init__(
         self,
         node_ocr: object | None = None,
         qwen: QwenLlmProvider | OpenRouterLlmProvider | None = None,
+        systemone: SystemOneNodeNameReader | None = None,
+        *,
+        provider: str | None = None,
     ) -> None:
+        self._timeouts = RecognitionTimeouts.from_env()
         self.node_ocr = node_ocr
         self.qwen = qwen
-        self._qwen_lock = Lock()
+        self.systemone = systemone
+        self._openrouter_fallback: LlmProvider | None = None
+        self._provider = provider
+        self._resolved_provider: str | None = None
+        self._provider_lock = Lock()
+        self._vision_lock = Lock()
+        self._systemone_lock = Lock()
+
+    @property
+    def provider(self) -> str:
+        """Reader used for Node names: ``systemone`` or ``llm``.
+
+        An explicit ``provider`` argument wins, then an injected ``qwen``
+        provider (callers that hand in a client mean to use it), and otherwise
+        ``AGENT3_NODE_NAME_PROVIDER`` decides. The decision is cached for the
+        lifetime of this recognizer (one recognition run).
+        """
+
+        if self._provider is not None:
+            return normalize_node_name_provider(self._provider)
+        resolved = self._resolved_provider
+        if resolved is None:
+            with self._provider_lock:
+                resolved = self._resolved_provider
+                if resolved is None:
+                    resolved = (
+                        "llm" if self.qwen is not None else node_name_provider()
+                    )
+                    self._resolved_provider = resolved
+        return resolved
+
+    def _decision_reader(self) -> SystemOneNodeNameReader | None:
+        """The candidate-scoring reader, built on first use when selected."""
+
+        if self.provider != "systemone":
+            return None
+        reader = self.systemone
+        if reader is None:
+            with self._systemone_lock:
+                reader = self.systemone
+                if reader is None:
+                    reader = SystemOneNodeNameReader.from_env()
+                    self.systemone = reader
+        return reader
 
     def read_crop(
         self,
@@ -112,8 +191,9 @@ class NodeNameRecognizer:
     ) -> tuple[str, float | None]:
         """Read one original-orientation Node crop with the configured provider.
 
-        Returns ``(text, confidence)``. Confidence is ``None`` unless the
-        OCR payload exposes a usable confidence field.
+        Returns ``(text, confidence)``. Confidence is the decision
+        probability when the System One service answers, and ``None`` when a
+        generated reading carries no confidence field.
         """
         return self.read_image(
             self.encode_crop(decoded, bbox), page_number, index, table_rows
@@ -143,6 +223,12 @@ class NodeNameRecognizer:
         index: int,
         table_rows: tuple[NodeStringTableRow, ...] = (),
     ) -> tuple[str, float | None]:
+        """Read one crop under the configured Node-name step budget."""
+
+        with recognition_deadline(self._timeouts.agent3_node_name):
+            return self._read_image(image_bytes, page_number, index, table_rows)
+
+    def _read_image(self, image_bytes, page_number, index, table_rows):
         if not image_bytes:
             return "", None
         if self.node_ocr is not None:
@@ -156,20 +242,59 @@ class NodeNameRecognizer:
             )
             return parsed.markdown.strip(), _service_ocr_confidence(parsed)
 
+        decision_reader = self._decision_reader()
+        if decision_reader is not None:
+            decision = decision_reader.decide(
+                image_bytes,
+                table_rows,
+                page_number=page_number,
+                index=index,
+            )
+            if (
+                decision.choice
+                and decision.choice.strip() == decision_reader.config.no_match_label.strip()
+            ):
+                text = self._transcribe_no_match(image_bytes)
+                if text:
+                    return text, None
+            return decision.name, decision.confidence
+
         llm = self.qwen
         if llm is None:
-            with self._qwen_lock:
+            with self._vision_lock:
                 llm = self.qwen
                 if llm is None:
                     llm = create_llm_provider_from_env()
                     self.qwen = llm
+        return self._read_vision(
+            llm, _node_name_prompt(table_rows), image_bytes,
+            self._timeouts.agent3_node_name,
+        ), None
+
+    def _transcribe_no_match(self, image_bytes: bytes) -> str:
+        request_timeout()
+        report_provider_status("System One returned No Match. Reading with OpenRouter.")
+        llm = self._openrouter_fallback
+        if llm is None:
+            with self._vision_lock:
+                llm = self._openrouter_fallback
+                if llm is None:
+                    llm = create_llm_provider_from_env(provider="openrouter")
+                    self._openrouter_fallback = llm
+        return self._read_vision(
+            llm, _NODE_NAME_TRANSCRIPTION_PROMPT, image_bytes, request_timeout()
+        )
+
+    def _read_vision(
+        self, llm: LlmProvider, prompt: str, image_bytes: bytes, seconds: float
+    ) -> str:
         completion = llm.complete_with_image(
-            _node_name_prompt(table_rows),
+            prompt,
             image_bytes,
             mime_type="image/png",
-            system_prompt=_NODE_NAME_SYSTEM_PROMPT,
+            system_prompt=_NODE_NAME_SYSTEM_PROMPT.replace("{seconds}", f"{seconds:g}"),
         )
-        return _clean_node_name_completion(completion.content), None
+        return _clean_node_name_completion(completion.content)
 
 
 def _service_ocr_confidence(parsed: object) -> float | None:
@@ -215,20 +340,24 @@ def _node_name_prompt(rows: tuple[NodeStringTableRow, ...]) -> str:
     irrelevant to reading a name and a count sitting next to a plausible
     name is exactly the kind of unrelated token a vision model copies back,
     so they are deliberately withheld.
+
+    The wording stays neutral about naming conventions, exactly like the
+    System One reader: it names the image and the candidate list and asks
+    which candidate looks most like the printed name. Rules such as token
+    order, abbreviation equivalence or allowed prefixes belong to a particular
+    drawing, so they are not spelled out here; the choice rests on the crop.
     """
 
     candidates = [row.node for row in rows]
     return (
-        "Read the Node/equipment name visible in this crop. The image is in "
-        "its original drawing orientation; do not reinterpret it as rotated. "
-        "The following Node names were extracted from the same page table:\n"
+        "Read the name printed in this crop. The image is in its original "
+        "drawing orientation; do not reinterpret it as rotated. "
+        "The following names were extracted from the same page table:\n"
         + json.dumps(candidates, ensure_ascii=False)
-        + "\nPrefer and return an exact Node name from this list whenever the "
-        "visible label can reasonably correspond to it. If the crop shows no "
-        "readable equipment name, or nothing that corresponds to a listed "
-        f"name, return the literal {_NO_MATCH_MARKER} instead of guessing: "
-        "quantities, dimensions, notes and other drawing annotations are "
-        f"never Node names. Return only the name, or only {_NO_MATCH_MARKER}."
+        + "\nChoose the single listed name that looks most like the name "
+        "printed in the crop. If none of them looks like it, return the "
+        f"literal {_NO_MATCH_MARKER}. Return only that name, or only "
+        f"{_NO_MATCH_MARKER}."
     )
 
 
@@ -375,6 +504,13 @@ def _equipment_signature(text: str) -> tuple[str, str, int] | None:
     fallback_id = standalone_numbers[0] if len(standalone_numbers) >= 2 else ""
     token_match = _EQUIPMENT_TOKEN_PATTERN.search(upper)
     equipment_token = token_match.group(1) if token_match else ""
+    if equipment_token in {"CB", "CMB"}:
+        equipment_token = "CBX"
+    # Preserve the complete dotted/numeric INV identity rather than just the
+    # first number (e.g. INV1105.02 must remain distinct from INV1105.03).
+    prefix = _extract_inv_prefix(upper)
+    if prefix.startswith("INV "):
+        inv_id = re.sub(r"[^A-Z0-9]", "", prefix[4:])
     return (inv_id or fallback_id, equipment_token, sequence)
 
 
@@ -441,22 +577,22 @@ def _normalize_name(value: str) -> str:
 
 
 def _extract_equipment_name(text: str) -> str:
-    candidates = re.findall(r"[A-Z0-9][A-Z0-9 _-]*(?:CBX|LBD|LYNX)[A-Z0-9 _-]*", text.upper())
+    candidates = re.findall(r"[A-Z0-9][A-Z0-9 ._-]*(?:CBX|CMB|CB|LBD|LYNX)[A-Z0-9 ._-]*", text.upper())
     if not candidates:
-        candidates = re.findall(r"(?:CBX|LBD|LYNX)[-_ ]?[A-Z0-9_-]+", text.upper())
+        candidates = re.findall(r"(?:CBX|CMB|CB|LBD|LYNX)[-_ ]?[A-Z0-9_.-]+", text.upper())
     if not candidates:
         return ""
     return re.sub(r"\s+", " ", candidates[0]).strip(" _-")
 
 
 def _extract_inv_prefix(node_name: str) -> str:
-    """Return the part of a Node name before its CBX/LBD token."""
+    """Return the INV part before a supported equipment abbreviation."""
 
     text = re.sub(r"\s+", " ", node_name.upper()).strip()
     # Only a letter continues an equipment token.  The separator itself is a
     # drawing detail ("-CBX-", "CBX.22", "CBX_01") and must never hide the
     # token, or every Node of a page that prints it stays unnamed.
-    token = re.search(r"(?:CBX|LBD)(?![A-Z])", text)
+    token = _EQUIPMENT_TOKEN_PATTERN.search(text)
     if token is None:
         return ""
     prefix = text[: token.start()].strip(" _-")
@@ -480,7 +616,7 @@ def _extract_inv_prefix(node_name: str) -> str:
 def _inv_prefix_after_token(following: str) -> str:
     """Extract ``INV <id>`` from the text following a CBX/LBD token."""
 
-    labeled = re.search(r"INV[^A-Z0-9]*([0-9]{1,6}[A-Z]?[0-9]{0,6})", following)
+    labeled = re.search(r"INV[^A-Z0-9]*([0-9]{1,6}[A-Z]?[0-9]{0,6}(?:\.[0-9]{1,6})?)", following)
     if labeled is not None:
         return "INV " + re.sub(r"[^A-Z0-9]", "", labeled.group(1))
     # No INV keyword: only trust an alphanumeric block id (e.g. "11A101"),
@@ -502,18 +638,21 @@ def _match_table_name(text: str, table_by_name: dict[str, object], used: set[str
     # directional substring test can never see.
     text_signature = _equipment_signature(text)
     if text_signature is not None:
-        signature_matches = [
-            key
-            for key, row in table_by_name.items()
-            if key not in used
-            and _signature_matches(
-                text_signature,
-                _equipment_signature(str(getattr(row, "node"))),
-                fuzzy_id=True,
-            )
-        ]
-        if len(signature_matches) == 1:
-            return str(getattr(table_by_name[signature_matches[0]], "node"))
+        for fuzzy_id in (False, True):
+            signature_matches = [
+                key
+                for key, row in table_by_name.items()
+                if key not in used
+                and _signature_matches(
+                    text_signature,
+                    _equipment_signature(str(getattr(row, "node"))),
+                    fuzzy_id=fuzzy_id,
+                )
+            ]
+            if len(signature_matches) == 1:
+                return str(getattr(table_by_name[signature_matches[0]], "node"))
+            if signature_matches:
+                return ""
     extracted = _normalize_name(_extract_equipment_name(text))
     if extracted in table_by_name and extracted not in used:
         return str(getattr(table_by_name[extracted], "node"))

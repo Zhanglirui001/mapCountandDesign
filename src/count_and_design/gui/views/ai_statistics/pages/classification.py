@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import (
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QPushButton,
+    QLayout,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
@@ -30,7 +30,7 @@ from .....application.ai_statistics import (
 )
 from .....i18n import tr
 from ...widgets import disable_combo_scroll
-from ..widgets import WorkflowStagePage, panel_header
+from ..widgets import PageImagePreview, WorkflowStagePage, panel_header
 
 
 _PAGE_TYPES = tuple(item.value for item in DrawingPageType)
@@ -46,6 +46,10 @@ _PAGE_TYPE_TRANSLATIONS = {
     DrawingPageType.OTHER.value: (
         "ai_statistics.page_type.other",
         "Other",
+    ),
+    DrawingPageType.TYPICAL_DC_WIRING.value: (
+        "ai_statistics.page_type.typical_dc_wiring",
+        "Typical DC Wiring",
     ),
 }
 
@@ -67,7 +71,7 @@ class ClickableThumbnailLabel(QLabel):
 
 
 class PagePreviewDialog(QDialog):
-    """Maximized, scrollable PDF page preview with zoom controls."""
+    """Maximized PDF page preview with wheel zoom and left-button panning."""
 
     def __init__(
         self,
@@ -83,83 +87,14 @@ class PagePreviewDialog(QDialog):
         )
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
         self.resize(1100, 760)
-        self._source = pixmap
-        self._scale = 1.0
-        self._fit_to_window = True
-
-        root = QVBoxLayout(self)
-        toolbar = QHBoxLayout()
-        toolbar.addStretch()
-        self._zoom_out = QPushButton("−")
-        self._zoom_in = QPushButton("+")
-        self._fit = QPushButton(
-            tr("ai_statistics.preview_fit", "Fit to Window")
-        )
-        self._actual = QPushButton(
-            tr("ai_statistics.preview_actual", "Actual Size")
-        )
-        self._close = QPushButton(tr("common.close", "Close"))
-        self._zoom_out.clicked.connect(lambda: self._set_scale(self._scale / 1.2))
-        self._zoom_in.clicked.connect(lambda: self._set_scale(self._scale * 1.2))
-        self._fit.clicked.connect(self._fit_image)
-        self._actual.clicked.connect(lambda: self._set_scale(1.0))
-        self._close.clicked.connect(self.accept)
-        for button in (
-            self._zoom_out,
-            self._zoom_in,
-            self._fit,
-            self._actual,
-            self._close,
-        ):
-            toolbar.addWidget(button)
-        root.addLayout(toolbar)
-
-        self._scroll = QScrollArea()
-        self._scroll.setWidgetResizable(False)
-        self._image = QLabel()
-        self._image.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._image.setStyleSheet("background: #20242a;")
-        self._scroll.setWidget(self._image)
-        self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(self._scroll, 1)
-        self._fit_image()
-
-    @property
-    def scale_factor(self) -> float:
-        return self._scale
-
-    def _set_scale(self, scale: float) -> None:
-        self._fit_to_window = False
-        self._scale = max(0.1, min(5.0, scale))
-        size = self._source.size() * self._scale
-        self._image.setPixmap(
-            self._source.scaled(
-                size,
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+        self.canvas = PageImagePreview(pixmap)
+        self.canvas.setToolTip(
+            tr(
+                "ai_statistics.preview_interaction_tip",
+                "Use the mouse wheel to zoom and drag with the left button to pan",
             )
         )
-        self._image.resize(self._image.pixmap().size())
-
-    def _fit_image(self) -> None:
-        self._fit_to_window = True
-        viewport = self._scroll.viewport().size()
-        if viewport.width() <= 1 or viewport.height() <= 1:
-            viewport = self.size()
-        scaled = self._source.scaled(
-            max(1, viewport.width() - 24),
-            max(1, viewport.height() - 24),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self._scale = scaled.width() / max(1, self._source.width())
-        self._image.setPixmap(scaled)
-        self._image.resize(scaled.size())
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        if self._fit_to_window:
-            self._fit_image()
+        QVBoxLayout(self).addWidget(self.canvas)
 
 
 class SourceCategoryLabel(QLabel):
@@ -246,11 +181,7 @@ class PageClassificationCard(QFrame):
         self.category_combo = disable_combo_scroll(QComboBox())
         for page_type in _PAGE_TYPES:
             self.category_combo.addItem(_page_type_label(page_type), page_type)
-        self.category_combo.blockSignals(True)
-        self.category_combo.setCurrentIndex(
-            self.category_combo.findData(page.page_type)
-        )
-        self.category_combo.blockSignals(False)
+        self.set_page_type(page.page_type)
         self.category_combo.currentIndexChanged.connect(
             lambda _index: self.category_changed.emit(
                 self.page_number,
@@ -270,6 +201,11 @@ class PageClassificationCard(QFrame):
         metadata_row.addWidget(self.source_category, 1)
         root.addLayout(metadata_row)
         self.retranslate()
+
+    def set_page_type(self, page_type: str) -> None:
+        if self.category_combo.currentData() != page_type:
+            with QSignalBlocker(self.category_combo):
+                self.category_combo.setCurrentIndex(self.category_combo.findData(page_type))
 
     def retranslate(self) -> None:
         self.page_label.setText(
@@ -323,28 +259,33 @@ class ResponsiveCardGrid(QWidget):
     def column_count(self) -> int:
         return self._column_count
 
-    def add_card(self, card: PageClassificationCard) -> None:
-        self._cards.append(card)
-        self._reflow()
+    def set_cards(self, cards: list[PageClassificationCard]) -> None:
+        if self._cards == cards:
+            return
+        self._cards = cards
+        self._reflow(force=True)
 
-    def _reflow(self) -> None:
+    def _reflow(self, *, force: bool = False) -> None:
         available = max(self.CARD_WIDTH, self.width())
         columns = max(
             1,
             (available + self.SPACING)
             // (self.CARD_WIDTH + self.SPACING),
         )
-        if columns == self._column_count and self._layout.count():
+        if not force and columns == self._column_count:
             return
         self._column_count = columns
         while self._layout.count():
             self._layout.takeAt(0)
         for index, card in enumerate(self._cards):
+            moved = card.parentWidget() is not self
             self._layout.addWidget(
                 card,
                 index // columns,
                 index % columns,
             )
+            if moved:
+                card.show()
         self.updateGeometry()
 
     def resizeEvent(self, event) -> None:
@@ -435,7 +376,10 @@ class PageClassificationPage(WorkflowStagePage):
         self._pdf_name: str | None = None
         self._pdf_path = None
         self._result: PageClassificationResult | None = None
+        self._cards: dict[int, PageClassificationCard] = {}
+        self._groups: dict[str, tuple[QFrame, QLabel, ResponsiveCardGrid]] = {}
         self._preview_dialog: PagePreviewDialog | None = None
+        self._scroll_restore: tuple[int, tuple[int, int] | None] | None = None
         self._group_layout = None
         self._setup_ui()
         self.retranslate()
@@ -477,8 +421,13 @@ class PageClassificationPage(WorkflowStagePage):
         self.results_scroll = QScrollArea()
         self.results_scroll.setWidgetResizable(True)
         self.results_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scrollbar = self.results_scroll.verticalScrollBar()
+        scrollbar.rangeChanged.connect(self._schedule_scroll_restore)
+        scrollbar.actionTriggered.connect(self._clear_scroll_restore)
+        scrollbar.sliderPressed.connect(self._clear_scroll_restore)
         self._groups_widget = QWidget()
         self._group_layout = QVBoxLayout(self._groups_widget)
+        self._group_layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         self._group_layout.setContentsMargins(0, 0, 0, 0)
         self._group_layout.setSpacing(10)
         self._group_layout.addStretch()
@@ -489,11 +438,46 @@ class PageClassificationPage(WorkflowStagePage):
         layout.addWidget(self.counts_panel)
         return container
 
+    def _clear_scroll_restore(self, *_args) -> None:
+        self._scroll_restore = None
+
+    def _schedule_scroll_restore(self, *_args) -> None:
+        if self._scroll_restore is not None:
+            QTimer.singleShot(0, self, self._restore_scroll_position)
+
+    def _restore_scroll_position(self) -> None:
+        if self._scroll_restore is None:
+            return
+        position, anchor = self._scroll_restore
+        self._group_layout.activate()
+        if anchor is not None:
+            offset, page_number = anchor
+            card = self._cards.get(page_number)
+            if card is not None and card.isVisibleTo(self._groups_widget):
+                position = card.mapTo(self._groups_widget, QPoint()).y() - offset
+        self.results_scroll.verticalScrollBar().setValue(position)
+
+    def _visible_scroll_anchor(
+        self, old_types: dict[int, str], new_types: dict[int, str],
+    ) -> tuple[int, int] | None:
+        viewport = self.results_scroll.viewport()
+        candidates = []
+        for number, card in self._cards.items():
+            if not card.isVisible() or old_types.get(number) != new_types.get(number):
+                continue
+            offset = card.mapTo(viewport, QPoint()).y()
+            if offset + card.height() > 0:
+                candidates.append((offset, number))
+        return min(candidates, default=None)
+
     def _clear_groups(self) -> None:
+        self._cards.clear()
+        self._groups.clear()
         while self._group_layout.count():
             item = self._group_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
+                widget.hide()
                 widget.deleteLater()
 
     def _render_thumbnail(self, page_number: int) -> QPixmap:
@@ -517,22 +501,78 @@ class PageClassificationPage(WorkflowStagePage):
         result: PageClassificationResult,
         pdf_path=None,
     ) -> None:
-        if pdf_path is not None:
-            self._pdf_path = pdf_path
-        if self._result is result:
+        pdf_path = self._pdf_path if pdf_path is None else pdf_path
+        previous = self._result
+        same_pdf = self._pdf_path == pdf_path
+        if same_pdf and previous is result:
             return
-        self._result = result
-        self._clear_groups()
-        grouped = {
-            page_type: tuple(
-                page for page in result.pages if page.page_type == page_type
+        self._clear_scroll_restore()
+        reuse_cards = (
+            same_pdf
+            and previous is not None
+            and previous.thumbnails is result.thumbnails
+            and len(previous.pages) == len(result.pages)
+            and all(
+                old is new or (
+                    old.page_number == new.page_number
+                    and old.source is new.source
+                    and old.purpose == new.purpose
+                    and old.page_type in _PAGE_TYPES
+                    and new.page_type in _PAGE_TYPES
+                )
+                for old, new in zip(previous.pages, result.pages)
             )
-            for page_type in _PAGE_TYPES
-        }
-        for page_type in _PAGE_TYPES:
-            pages = grouped[page_type]
-            if not pages:
+        )
+        scrollbar = self.results_scroll.verticalScrollBar()
+        if same_pdf and previous is not None:
+            old_types = {page.page_number: page.page_type for page in previous.pages}
+            new_types = {page.page_number: page.page_type for page in result.pages}
+            if old_types and old_types.keys() == new_types.keys():
+                anchor = None
+                if not reuse_cards or any(card.category_combo.hasFocus() for card in self._cards.values()):
+                    # Keep the neighboring pages in view when the edited card moves.
+                    anchor = self._visible_scroll_anchor(old_types, new_types)
+                    self.results_scroll.setFocus(Qt.FocusReason.OtherFocusReason)
+                self._scroll_restore = (scrollbar.value(), anchor)
+        self._pdf_path = pdf_path
+        self._result = result
+        if not reuse_cards:
+            self._clear_groups()
+            self._build_groups()
+
+        grouped = {page_type: [] for page_type in _PAGE_TYPES}
+        for page in result.pages:
+            if page.page_type not in grouped:
                 continue
+            card = self._cards.get(page.page_number)
+            if card is None:
+                card = PageClassificationCard(page, self._render_thumbnail(page.page_number))
+                card.category_changed.connect(self.classification_changed)
+                card.preview_requested.connect(self._open_page_preview)
+                self._cards[page.page_number] = card
+            else:
+                card.set_page_type(page.page_type)
+            grouped[page.page_type].append(card)
+
+        for page_type, cards in grouped.items():
+            group, count, grid = self._groups[page_type]
+            grid.set_cards(cards)
+            if count.property("pageCount") != len(cards):
+                count.setProperty("pageCount", len(cards))
+                count.setText(
+                    tr("ai_statistics.pages_count", "{count} pages").format(count=len(cards))
+                )
+            group.setVisible(bool(cards))
+        self.counts_panel.set_counts(result.pages)
+        self.canvas_stack.setCurrentIndex(self.CANVAS_PREVIEW)
+        if self._scroll_restore is None:
+            scrollbar.setValue(0)
+        else:
+            self._restore_scroll_position()
+            self._schedule_scroll_restore()
+
+    def _build_groups(self) -> None:
+        for page_type in _PAGE_TYPES:
             group = QFrame()
             group.setObjectName("classificationGroup")
             group.setStyleSheet(
@@ -547,32 +587,31 @@ class PageClassificationPage(WorkflowStagePage):
             title.setObjectName("classificationGroupTitle")
             title.setProperty("pageType", page_type)
             title.setStyleSheet("font-weight: 600; color: #334155;")
-            count = QLabel(
-                tr("ai_statistics.pages_count", "{count} pages").format(
-                    count=len(pages)
-                )
-            )
+            count = QLabel()
             count.setObjectName("muted")
-            count.setProperty("pageCount", len(pages))
             title_row.addWidget(title)
             title_row.addStretch()
             title_row.addWidget(count)
             group_layout.addLayout(title_row)
 
             cards = ResponsiveCardGrid()
-            for page in pages:
-                card = PageClassificationCard(
-                    page,
-                    self._render_thumbnail(page.page_number),
-                )
-                card.category_changed.connect(self.classification_changed)
-                card.preview_requested.connect(self._open_page_preview)
-                cards.add_card(card)
+            margins = group_layout.contentsMargins()
+            available_width = self._groups_widget.width() - margins.left() - margins.right()
+            cards.resize(max(cards.CARD_WIDTH, available_width), cards.height())
             group_layout.addWidget(cards)
             self._group_layout.addWidget(group)
+            self._groups[page_type] = (group, count, cards)
         self._group_layout.addStretch()
-        self.counts_panel.set_counts(result.pages)
-        self.canvas_stack.setCurrentIndex(self.CANVAS_PREVIEW)
+
+    def restore_page_type(self, page_number: int) -> None:
+        if self._result is None:
+            return
+        card = self._cards.get(page_number)
+        if card is not None:
+            for page in self._result.pages:
+                if page.page_number == page_number:
+                    card.set_page_type(page.page_type)
+                    break
 
     def _open_page_preview(self, page_number: int) -> None:
         pixmap = QPixmap()
@@ -602,6 +641,7 @@ class PageClassificationPage(WorkflowStagePage):
         self._preview_dialog = None
 
     def show_empty(self) -> None:
+        self._clear_scroll_restore()
         self._pdf_name = None
         self._pdf_path = None
         self._result = None
@@ -609,7 +649,10 @@ class PageClassificationPage(WorkflowStagePage):
         self.canvas_stack.setCurrentIndex(self.CANVAS_EMPTY)
         self.counts_panel.set_counts(())
 
-    def set_pdf_loaded(self, filename: str) -> None:
+    def set_pdf_loaded(self, filename: str, *, pdf_document: QPdfDocument | None = None) -> None:
+        self._clear_scroll_restore()
+        if pdf_document is not None:
+            self._pdf_document = pdf_document
         self._pdf_name = filename
         self._result = None
         self.canvas_meta.setText(filename)

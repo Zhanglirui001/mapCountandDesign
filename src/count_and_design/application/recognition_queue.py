@@ -7,6 +7,12 @@ SQLite serializes queue edits. A held OS file lock proves each ticket's owner
 is alive, so a crashed or killed process cannot block the queue indefinitely.
 """
 
+from count_and_design.application.config import (
+    ExecutionConfig,
+    PathConfig,
+)
+
+
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -20,7 +26,8 @@ def is_queue_busy(exc: sqlite3.OperationalError) -> bool:
 
 
 @contextmanager
-def _queue_database(directory: Path, timeout=0.1):
+def _queue_database(directory: Path, timeout=None):
+    timeout = ExecutionConfig.from_env().queue_poll_timeout if timeout is None else timeout
     db = sqlite3.connect(directory / "queue.sqlite3", timeout=timeout)
     try:
         db.execute("CREATE TABLE IF NOT EXISTS tickets "
@@ -33,10 +40,11 @@ def _queue_database(directory: Path, timeout=0.1):
 
 
 def queue_directory() -> Path:
-    configured = os.environ.get("COUNT_DESIGN_QUEUE_DIR")
+    configured = PathConfig.from_env().count_design_queue_dir
     if configured:
         return Path(configured).resolve()
-    base = Path(os.environ.get("LOCALAPPDATA", Path.home() / ".local" / "share"))
+    from .config import local_app_data
+    base = local_app_data()
     return base / "CountAndDesign" / "recognition-queue"
 
 
@@ -82,7 +90,7 @@ class RecognitionTicket:
         self.lease = _Lease(self.path, create=True)
         self.closed = False
         try:
-            with self._database(timeout=3) as db:
+            with self._database(timeout=ExecutionConfig.from_env().queue_write_timeout) as db:
                 self._prune(db)
                 db.execute("INSERT INTO tickets(token) VALUES (?)", (self.token,))
         except Exception:
@@ -90,7 +98,8 @@ class RecognitionTicket:
             self.path.unlink(missing_ok=True)
             raise
 
-    def _database(self, timeout=0.1):
+    def _database(self, timeout=None):
+        timeout = ExecutionConfig.from_env().queue_poll_timeout if timeout is None else timeout
         return _queue_database(self.directory, timeout)
 
     def _prune(self, db):
@@ -146,7 +155,7 @@ class RecognitionWorkerLease:
             # Publish the worker lease before checking admission. A concurrent
             # stale sweep either sees this lease or removes the row first; a
             # worker whose original ticket was removed must never start work.
-            with _queue_database(self.directory, timeout=3) as db:
+            with _queue_database(self.directory, timeout=ExecutionConfig.from_env().queue_write_timeout) as db:
                 first = db.execute("SELECT token FROM tickets ORDER BY seq LIMIT 1").fetchone()
                 if first != (token,) or not _held(self.directory / (token + ".lease")):
                     raise RuntimeError("Recognition owner exited or admission was revoked before worker startup")

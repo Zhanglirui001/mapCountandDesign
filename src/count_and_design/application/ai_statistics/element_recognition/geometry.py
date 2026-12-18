@@ -2,13 +2,29 @@
 
 from __future__ import annotations
 
+from count_and_design.application.config import GeometryConfig
+
 from collections.abc import Sequence
 from dataclasses import dataclass
-from math import floor
+from math import floor, isfinite
 from statistics import mean, median
 
 from ...ai.types import BoundingBox
 from .contracts import PanelOrientation, TrackerDefinition
+
+
+# Surviving same-kind detections above 30% IoU need review; equality is allowed.
+
+
+def intersection_over_union(left: BoundingBox, right: BoundingBox) -> float:
+    """Return IoU, treating degenerate rectangles as having zero area."""
+    width = max(0.0, min(left.x2, right.x2) - max(left.x1, right.x1))
+    height = max(0.0, min(left.y2, right.y2) - max(left.y1, right.y1))
+    intersection = width * height
+    left_area = max(0.0, left.x2 - left.x1) * max(0.0, left.y2 - left.y1)
+    right_area = max(0.0, right.x2 - right.x1) * max(0.0, right.y2 - right.y1)
+    union = left_area + right_area - intersection
+    return intersection / union if union > 0.0 else 0.0
 
 
 def center(box: BoundingBox) -> tuple[float, float]:
@@ -242,12 +258,14 @@ class TrackerLengthCheck:
 # YOLO box jitter stays well below this, while a Tracker covering half of its
 # classified strings (or a merged pair classified as a single string) clears
 # it.
-TRACKER_LENGTH_TOLERANCE = 0.3
+
+
+# Node row pitches are measured from the same Tracker geometry as Row names.
 
 
 def check_tracker_lengths(
     samples: Sequence[TrackerLengthSample],
-    tolerance: float = TRACKER_LENGTH_TOLERANCE,
+    tolerance: float | None = None,
 ) -> TrackerLengthCheck:
     """Flag Trackers whose long side contradicts their string classification.
 
@@ -259,6 +277,7 @@ def check_tracker_lengths(
     Tracker so the check stays available for multi-string-only equipment.
     """
 
+    tolerance = GeometryConfig.from_env().agent3_tracker_length_tolerance if tolerance is None else tolerance
     classified = [sample for sample in samples if sample.strings > 0]
     if len(classified) < 2:
         return TrackerLengthCheck(0.0, ())
@@ -316,6 +335,12 @@ def group_rows(boxes: list[BoundingBox]) -> tuple[str, tuple[RowGroup, ...], flo
     return u_axis, groups, pitch
 
 
+def measured_row_pitch(boxes: list[BoundingBox]) -> float | None:
+    """Return the pitch of a Node with at least two detected Rows."""
+    _axis, groups, pitch = group_rows(boxes)
+    return pitch if len(groups) > 1 and isfinite(pitch) and pitch > 0 else None
+
+
 def approximate_pitch(centers: list[float], tolerance: float) -> float:
     gaps = [right - left for left, right in zip(centers, centers[1:]) if right > left]
     if not gaps:
@@ -328,6 +353,13 @@ def approximate_pitch(centers: list[float], tolerance: float) -> float:
         if residual <= tolerance:
             valid.append(candidate)
     return max(valid) if valid else median(gaps)
+
+
+def row_alignment_bounds(boxes: Sequence[BoundingBox], axis: str) -> tuple[float, float]:
+    """Tracker span on the Row-order axis, padded for detection jitter."""
+    intervals = [(box.x1, box.x2) if axis == "x" else (box.y1, box.y2) for box in boxes]
+    tolerance = max(1.0, median(short_side(box) for box in boxes) * 0.5)
+    return min(low for low, _ in intervals) - tolerance, max(high for _, high in intervals) + tolerance
 
 
 def axis_center(box: BoundingBox, axis: str) -> float:
@@ -358,6 +390,13 @@ def format_length(coefficient: float, identifier: str) -> str:
         return "0mm"
     text = f"{coefficient:.6f}".rstrip("0").rstrip(".")
     return f"{text}{identifier}"
+
+
+def format_offset(ratio: float, step: float, identifier: str) -> str:
+    """Quantize the magnitude so signed offsets round symmetrically."""
+    magnitude = snap_positive(abs(ratio), step)
+    text = format_length(magnitude, identifier)
+    return f"-{text}" if ratio < 0 and magnitude > 0 and identifier else text
 
 
 def polarity_for_side(

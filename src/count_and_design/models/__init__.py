@@ -1,4 +1,5 @@
 from .assembled_product import AssembledProduct
+from .drawing_scale import DrawingScale
 from .connector import Connector
 from .fuse import Fuse
 from .ibex import IBEXBranch, IBEXBranchCoordinate, IBEXProduct
@@ -19,6 +20,7 @@ from .data_fill import DataFillTarget, DataFillTerm, QuantityRef
 
 __all__ = [
     "AssembledProduct",
+    "DrawingScale",
     "Connector",
     "Fuse",
     "IBEXBranch",

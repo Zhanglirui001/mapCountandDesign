@@ -1,9 +1,26 @@
+# CI policy:
+#   - MR pipeline: test-guard + config-boundary only (block merge on test/config).
+#   - After merge (branch push): build-dev-preview on dev, build-sit-test on *-SIT.
+#   - master push: test-full; build-release when HEAD (or merge parent) has vX.Y.Z tag.
+#   - semver tag push alone does not build (tag may land before the MR merges).
+# When a branch has an open MR, skip the duplicate branch-push pipeline.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH
+    - if: $CI_COMMIT_TAG
+
 stages:
-  - version
+  - test
   - build
 
 variables:
   UV_VERSION: "0.11.23"
+  # Every uv sync/run below resolves its interpreter from .python-version
+  # (3.12.13), the same pin start.bat and count_and_design.spec require, so a
+  # pipeline build cannot silently use a different Python or OpenSSL.
   GIT_DEPTH: 0
   # GITLAB_API_TOKEN — Create a Project Access Token with ``api`` scope.
   #   Override in: Settings → CI/CD → Variables (takes precedence over this default).
@@ -12,6 +29,26 @@ variables:
   UPDATER_VERIFY_SSL: "true"
   # Runner-host .env copied into the workspace before PyInstaller bundles it.
   RUNNER_ENV_FILE: "C:\\GitLab-Runner\\config\\count-and-design\\.env"
+  # Pinned empty on purpose. The Windows shell executor writes every CI variable
+  # into one generated PowerShell script, encoded as UTF-8 without a BOM, and
+  # Windows PowerShell 5.1 reads that file with the system code page (GBK on the
+  # runner). A non-ASCII value can then consume the closing quote of its own
+  # assignment, so the script stops parsing and every job dies before its first
+  # command (CI_PROJECT_DIR empty, "unexpected token" in the log). That happens
+  # for merge request pipelines too, where the MR title and description are
+  # predefined variables carrying the text a person typed.
+  # Every predefined variable that can hold such free text therefore stays out
+  # of the generated script. Nothing in this pipeline reads them, and
+  # .gitlab-ci.yml variables take precedence over the predefined ones, so the
+  # runner writes empty strings. Extend this list whenever another predefined
+  # variable can carry non-ASCII text (the runner-side fix is to run the jobs
+  # with the pwsh shell, which reads UTF-8 without a BOM correctly).
+  CI_COMMIT_AUTHOR: ""
+  CI_COMMIT_DESCRIPTION: ""
+  CI_COMMIT_MESSAGE: ""
+  CI_COMMIT_TITLE: ""
+  CI_MERGE_REQUEST_DESCRIPTION: ""
+  CI_MERGE_REQUEST_TITLE: ""
 
 # Copy the runner-host .env into the repo root for PyInstaller (count_and_design.spec).
 .copy-runner-env:
@@ -29,87 +66,90 @@ variables:
       Write-Host "[OK] Copied $envFile -> $CI_PROJECT_DIR\.env"
 
 # ============================================================
-# Stage 1: Auto-version — 自动版本管理（仅 master 分支）
-#           纯 Python 实现，零外部依赖，替代 release-please
+# Stage 1.4: Test guard — 阻塞门禁
+#   即使套件仍有已知失败，这两件事必须成立：
+#     1. 结构规则（新测试必须声明分层、不得引入阻塞原语）
+#     2. 快层耗时预算（新增测试不得把快层拖慢）
+#   失败原因由 scripts/test_budget.py 打印，本地同命令可复现。
 # ============================================================
-auto-version:
-  stage: version
+test-guard:
+  stage: test
+  tags: [windows]
+  rules:
+    # Fast-tier structure and budget gates: MR only (merge closes the MR pipeline).
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - cd $CI_PROJECT_DIR
+    - pip install uv==$UV_VERSION
+    - uv sync --frozen --dev
+    - .\scripts\test.ps1 -Tier fast -GuardOnly
+
+# ============================================================
+# Stage 1.5: Test — 全量回归，每次流水线只跑一次
+#   本地开发只跑快层（scripts/test.ps1），最终把关放在这里。
+#   仓库目前有已知失败（见 AGENTS.md），先设 allow_failure，
+#   等这些失败清理后再改成阻塞。
+# ============================================================
+# Blocking config architecture check on branch, merge request and tag pipelines.
+config-boundary:
+  stage: test
+  tags: [windows]
+  allow_failure: false
+  rules:
+    - when: always
+  script:
+    - cd $CI_PROJECT_DIR
+    - pip install uv==$UV_VERSION
+    - uv sync --frozen --dev
+    - .\scripts\test.ps1 -Tier affected -Changed tests/test_config_boundary.py
+
+test-full:
+  stage: test
+  tags: [windows]
+  rules:
+    - if: $CI_COMMIT_BRANCH == "master"
+    - if: $CI_COMMIT_TAG
+  allow_failure: true
+  script:
+    - cd $CI_PROJECT_DIR
+    - pip install uv==$UV_VERSION
+    - uv sync --frozen --dev --extra mcp
+    - .\scripts\test.ps1 -Tier full -Extra "--junitxml=test-report.xml"
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - test-report.xml
+    reports:
+      junit: test-report.xml
+
+# Resolve vX.Y.Z on master (HEAD or merge parents) → RELEASE_TAG dotenv for build-release rules.
+detect-release-tag:
+  stage: test
   tags: [windows]
   rules:
     - if: $CI_COMMIT_BRANCH == "master"
   script:
-    # Configure git identity for automatic commit & push
-    - git config user.email "ci@gitlab"
-    - git config user.name "GitLab CI"
-    # Run the version manager (Python stdlib only, no extra deps)
-    # Requires GITLAB_API_TOKEN set in Settings → CI/CD → Variables
-    - python version_manager.py
+    - cd $CI_PROJECT_DIR
+    - .\scripts\ci_release.ps1 -Action Detect
+  artifacts:
+    reports:
+      dotenv: release.env
 
 # ============================================================
-# Stage 2a: Build Release EXE — 正式版本（tag pipeline）
-#            auto-version 创建 tag 后自动触发
+# Stage 2a: Build Release EXE — MR 合并到 master 后，若该提交带 vX.Y.Z 则发布
 # ============================================================
 build-release:
   stage: build
   tags: [windows]
+  needs:
+    - job: detect-release-tag
+      artifacts: true
   rules:
-    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
+    - if: $CI_COMMIT_BRANCH == "master" && $RELEASE_TAG =~ /^v\d+\.\d+\.\d+$/
   script:
     - cd $CI_PROJECT_DIR
-    # Clean
-    - |
-      @('dist', 'build', '.venv') | ForEach-Object { if (Test-Path $_) { Remove-Item -Recurse -Force $_ -ErrorAction SilentlyContinue } }
-    - Get-ChildItem -Recurse -Directory -Filter __pycache__ -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue 2>$null
-    - Write-Host "Workspace cleaned."
-
-    # Install uv
-    - pip install uv==$UV_VERSION
-
-    # Install dependencies
-    - uv sync --frozen --extra mcp
-
-    # Inject updater configuration
-    - python inject_updater.py src/count_and_design/application/updater.py "$CI_PROJECT_PATH" "$CI_API_V4_URL" "$GITLAB_API_TOKEN" "$UPDATER_VERIFY_SSL"
-
-    # Copy runner-host .env into workspace before PyInstaller bundles it
-    - !reference [.copy-runner-env, script]
-
-    # Build EXE
-    - uv run pyinstaller count_and_design.spec --clean
-
-    # Upload EXE to Generic Package Registry
-    - |
-      $exe = Get-ChildItem "dist/Count and Design*.exe" | Select-Object -First 1
-      if (-not $exe) {
-        Write-Error "No EXE found in dist/"
-        exit 1
-      }
-      $safeName = $exe.Name -replace '\s+', '_'
-      $encodedName = [uri]::EscapeDataString($safeName)
-      $pkgUrl = "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/count-and-design/$CI_COMMIT_TAG/$encodedName"
-      Write-Host "Uploading $($exe.Name) to Generic Package Registry..."
-      Invoke-RestMethod -Uri $pkgUrl -Method Put `
-        -Headers @{"PRIVATE-TOKEN" = "$GITLAB_API_TOKEN"} `
-        -InFile $exe.FullName
-
-    # Add asset link to the release created by auto-version
-    - |
-      $exe = Get-ChildItem "dist/Count and Design*.exe" | Select-Object -First 1
-      $safeName = $exe.Name -replace '\s+', '_'
-      $encodedName = [uri]::EscapeDataString($safeName)
-      $downloadUrl = "$CI_API_V4_URL/projects/$CI_PROJECT_ID/packages/generic/count-and-design/$CI_COMMIT_TAG/$encodedName"
-      $linkBody = @{
-        name = $exe.Name
-        url = $downloadUrl
-        link_type = "package"
-      } | ConvertTo-Json
-      Write-Host "Adding asset link to release $CI_COMMIT_TAG..."
-      Invoke-RestMethod -Uri "$CI_API_V4_URL/projects/$CI_PROJECT_ID/releases/$CI_COMMIT_TAG/assets/links" `
-        -Method Post `
-        -Headers @{"PRIVATE-TOKEN" = "$GITLAB_API_TOKEN"; "Content-Type" = "application/json"} `
-        -Body $linkBody
-
-    - Write-Host "Release build complete."
+    - .\scripts\ci_release.ps1 -Action Build
 
 # ============================================================
 # Stage 2b: Shared test-release build template
@@ -147,8 +187,6 @@ build-release:
     # Install dependencies
     - uv sync --frozen --extra mcp
 
-    # Inject updater configuration
-    - python inject_updater.py src/count_and_design/application/updater.py "$CI_PROJECT_PATH" "$CI_API_V4_URL" "$GITLAB_API_TOKEN" "$UPDATER_VERIFY_SSL"
 
     # Copy runner-host .env into workspace before PyInstaller bundles it
     - !reference [.copy-runner-env, script]
@@ -247,7 +285,7 @@ build-release:
     - Write-Host "$RELEASE_KIND build complete."
 
 # ============================================================
-# Stage 2b: Dev Preview — 仅 dev 分支，进入现有 Dev 更新通道
+# Stage 2b: Dev Preview — 合入 dev 后的 branch push 流水线打包
 # ============================================================
 build-dev-preview:
   extends: .build-test-release
@@ -257,10 +295,12 @@ build-dev-preview:
     BUILD_VERSION_SUFFIX: ""
     RELEASE_TAG_PATTERN: '^v\d{8}\.\d{6}$'
   rules:
-    - if: '$CI_COMMIT_BRANCH == "dev"'
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH == "dev"
 
 # ============================================================
-# Stage 2c: SIT Test — 任意以 -SIT 结尾的分支，不进入任何更新通道
+# Stage 2c: SIT Test — 合入 *-SIT 后的 branch push 流水线打包
 # ============================================================
 build-sit-test:
   extends: .build-test-release
@@ -270,4 +310,6 @@ build-sit-test:
     BUILD_VERSION_SUFFIX: "+sit"
     RELEASE_TAG_PATTERN: '^v\d{8}\.\d{6}-SIT$'
   rules:
-    - if: '$CI_COMMIT_BRANCH =~ /-SIT$/'
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: never
+    - if: $CI_COMMIT_BRANCH =~ /-SIT$/
